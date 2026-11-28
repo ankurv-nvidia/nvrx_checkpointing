@@ -369,11 +369,22 @@ static auto ReadNVFP4Header(Tensor::DType& durableDtype, nb::handle pyobj, std::
     {
         throw std::runtime_error(fmt::format("NVFP4 tensor {} is missing rowwise data, scales, or amax", tensorName));
     }
+    if (HasAttr(pyobj, "_scale_dtype"))
+    {
+        auto const scaleDtype = ObjectString(pyobj.attr("_scale_dtype"));
+        if (scaleDtype != "7" && !scaleDtype.contains("kFloat8E4M3"))
+        {
+            throw std::runtime_error(fmt::format("NVFP4 tensor {} uses unsupported scale dtype {}", tensorName, scaleDtype));
+        }
+    }
 
     auto const e4m3Mode = [&] {
         if (!HasAttr(pyobj, "_nvfp4_e4m3_max")) { return checkpoint::quant::NVFP4E4M3Mode::ScaleBound448; }
         auto scaleBound = nb::cast<uint16_t>(pyobj.attr("_nvfp4_e4m3_max"));
-        if (scaleBound == 448u) { return checkpoint::quant::NVFP4E4M3Mode::ScaleBound448; }    // NOLINT(readability-magic-numbers)
+        if (scaleBound == 0u || scaleBound == 448u)    // NOLINT(readability-magic-numbers)
+        {
+            return checkpoint::quant::NVFP4E4M3Mode::ScaleBound448;
+        }
         if (scaleBound == 256u) { return checkpoint::quant::NVFP4E4M3Mode::ScaleBound256; }
         throw std::runtime_error(fmt::format("NVFP4 tensor {} has unsupported _nvfp4_e4m3_max value: {}", tensorName, scaleBound));
     }();
