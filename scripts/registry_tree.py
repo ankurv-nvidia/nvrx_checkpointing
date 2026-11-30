@@ -37,9 +37,10 @@ page = _page_module()
 
 _INVALID, _DICT, _SCALAR, _BLOB, _TENSOR, _DTENSOR, _FIXED_BLOB = range(7)
 _REGISTRY_MAGIC = 0x32525453
-_REGISTRY_VERSION = 4
+_REGISTRY_VERSION = 5
 _METADATA_VERSION = 2
 _STRIDED_SHARD_VERSION = 4
+_COMPACT_SHARD_VERSION = 5
 _DTYPES = {
     1: "float16",
     2: "bfloat16",
@@ -68,6 +69,8 @@ _SCALAR_VALUE = struct.Struct("<B7xQ")
 _TENSOR_PREFIX = struct.Struct("<B7xQQ")
 _DTENSOR_PREFIX = struct.Struct("<IB")
 _SHARD_PREFIX = struct.Struct("<I4xQQ")
+_COMPACT_SHARD_PREFIX = struct.Struct("<I3xBQQ")
+_STRIDES = struct.Struct("<4Q")
 _DIM = struct.Struct("<5Q")
 _RANGES = struct.Struct("<9Q")
 _DEVICE = struct.Struct("<4sI")
@@ -192,10 +195,16 @@ def _tensor_value(reader: _Reader) -> _TensorValue:
 
 
 def _shard_value(reader: _Reader, version: int) -> _ShardValue:
-    rank, _, storage_size = reader.unpack(_SHARD_PREFIX)
+    if version >= _COMPACT_SHARD_VERSION:
+        rank, count, _, storage_size = reader.unpack(_COMPACT_SHARD_PREFIX)
+        _ndim(count)
+    else:
+        rank, _, storage_size = reader.unpack(_SHARD_PREFIX)
     ranges = _ranges(reader)
     reader.take(_DEVICE.size)
-    if version >= _STRIDED_SHARD_VERSION:
+    if version >= _COMPACT_SHARD_VERSION:
+        reader.take(_STRIDES.size)
+    elif version >= _STRIDED_SHARD_VERSION:
         _dim(reader)
     return _ShardValue(rank, storage_size, ranges)
 

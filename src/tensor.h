@@ -5,6 +5,7 @@
 #include <fmt/ranges.h>
 #include <fmt/std.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <numeric>
 #include <ranges>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -196,13 +198,34 @@ struct TensorShard
     DType    snapshotDtype{DType::Invalid};
     uint8_t  propertiesStateSize{LegacyPropertiesStateSize};
     bool     hasStrides{};
-    uint8_t  padding{};
+    uint8_t  numStrides{};
     uint64_t handle{};
     uint64_t storageSize{};
     DimRange sharddim;
 
-    DeviceId device;    // Only for snapshotting. Try to avoid using it
-    Dim      strides{};
+    DeviceId                      device;    // Only for snapshotting. Try to avoid using it
+    std::array<uint64_t, MaxDims> strides{};
+
+    [[nodiscard]] std::span<uint64_t const> GetStrides() const
+    {
+        if (numStrides > MaxDims) { throw std::length_error("Tensor stride count exceeds capacity"); }
+        return std::span{strides}.first(numStrides);
+    }
+
+    void SetStrides(Dim const& values)
+    {
+        strides    = {};
+        numStrides = static_cast<uint8_t>(values.size());
+        std::ranges::copy(values, strides.begin());
+        hasStrides = true;
+    }
+
+    void ClearStrides()
+    {
+        strides    = {};
+        numStrides = 0;
+        hasStrides = false;
+    }
 
     bool operator==(TensorShard const& other) const = default;
 
@@ -219,6 +242,7 @@ struct TensorShard
     {
         (void)sharddim.size();
         (void)fulldim.size();
+        (void)GetStrides();
 #ifdef TENSOR_SHARD_ASSERTION_ENABLED
         for (size_t dim = 0; dim < sharddim.size(); ++dim)
         {
@@ -414,7 +438,7 @@ static_assert(sizeof(Tensor::Range) == 16);
 static_assert(sizeof(Tensor::Dim) == 40);
 static_assert(sizeof(Tensor::DimRange) == 72);
 static_assert(sizeof(Tensor) == 72);
-static_assert(sizeof(TensorShard) == 144);
+static_assert(sizeof(TensorShard) == 136);
 // NOLINTEND(readability-magic-numbers)
 static_assert(std::is_trivially_copyable_v<DeviceId>);
 static_assert(std::is_trivially_copyable_v<DType>);

@@ -830,9 +830,10 @@ static void EmitTensorProperties(ByteBuffer& b, Tensor::DType dtype, TensorShard
     {
         if (shard.hasStrides)
         {
-            if (shard.strides.size() >= 4) { PutU8(b, '('); }
-            for (auto stride : shard.strides) { checkpoint::distcp::PickleInt(b, stride); }
-            PickleTupleClose(b, shard.strides.size());
+            auto const strides = shard.GetStrides();
+            if (strides.size() >= 4) { PutU8(b, '('); }
+            for (auto stride : strides) { checkpoint::distcp::PickleInt(b, stride); }
+            PickleTupleClose(b, strides.size());
         }
         else
         {

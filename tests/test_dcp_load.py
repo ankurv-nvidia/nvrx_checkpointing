@@ -174,6 +174,21 @@ def test_tensor_properties_preserve_local_chunk_strides(
 
 
 @pytest.mark.parametrize("state_size", _PROPERTY_STATE_SIZES)
+def test_tensor_properties_preserve_four_large_strides(tmp_path: Path, state_size: int) -> None:
+    shape = (1, 1, 1, 1)
+    tensor = torch.empty_strided(shape, (1 << 40, 1 << 48, (1 << 63) - 1, 0), dtype=torch.float32)
+    tensor.fill_(7)
+    properties_state = TensorProperties.create_from_tensor(tensor).__getstate__()[:state_size]
+    metadata = _write_tensor_chunks(tmp_path, shape, [(tensor, [(0, 1)] * 4)], [properties_state])
+    expected_properties = TensorProperties()
+    expected_properties.__setstate__(properties_state)
+    assert metadata.properties.__getstate__() == expected_properties.__getstate__()
+    loaded = {"weight": torch.zeros(shape)}
+    dcp.load(loaded, checkpoint_id=tmp_path)
+    torch.testing.assert_close(loaded["weight"], tensor)
+
+
+@pytest.mark.parametrize("state_size", _PROPERTY_STATE_SIZES)
 def test_prepended_expert_axis_keeps_optional_strides(tmp_path: Path, state_size: int) -> None:
     chunks = []
     properties_states = []

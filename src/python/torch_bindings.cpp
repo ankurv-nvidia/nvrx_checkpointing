@@ -513,11 +513,12 @@ static void ReadTensorProperties(TensorShard& shard, nb::handle tensor)
     shard.propertiesStateSize = static_cast<uint8_t>(state.size());
     if (state.size() == TensorShard::StridedPropertiesStateSize && !state[TensorShard::LegacyPropertiesStateSize].is_none())
     {
-        shard.hasStrides = true;
+        TensorShard::Dim strides;
         for (auto stride : nb::cast<nb::tuple>(state[TensorShard::LegacyPropertiesStateSize]))
         {
-            shard.strides.push_back(nb::cast<uint64_t>(stride));
+            strides.push_back(nb::cast<uint64_t>(stride));
         }
+        shard.SetStrides(strides);
     }
 }
 
@@ -715,11 +716,7 @@ static TensorState ShardedTensorState(RankTopology const& topo, nb::str& name, n
     }();
 
     if (!flattenedRange.is_none()) { throwError("flattened_range is not None"); }
-    if (prependAxisNumValue != 0 && !container["axis_fragmentations"].is_none())
-    {
-        shard.hasStrides = false;
-        shard.strides    = {};
-    }
+    if (prependAxisNumValue != 0 && !container["axis_fragmentations"].is_none()) { shard.ClearStrides(); }
 
     [&] {
         auto axisFragmentations = container["axis_fragmentations"];

@@ -281,11 +281,12 @@ static void WriteMetadataImpl(std::string const& outDir, nb::list const& tensors
                 shardInfo.propertiesStateSize = static_cast<uint8_t>(state.size());
                 if (state.size() == TensorShard::StridedPropertiesStateSize && !state[TensorShard::LegacyPropertiesStateSize].is_none())
                 {
-                    shardInfo.hasStrides = true;
+                    TensorShard::Dim strides;
                     for (auto stride : nb::cast<nb::tuple>(state[TensorShard::LegacyPropertiesStateSize]))
                     {
-                        shardInfo.strides.push_back(nb::cast<uint64_t>(stride));
+                        strides.push_back(nb::cast<uint64_t>(stride));
                     }
+                    shardInfo.SetStrides(strides);
                 }
             }
             st.AddShard(shardInfo);
