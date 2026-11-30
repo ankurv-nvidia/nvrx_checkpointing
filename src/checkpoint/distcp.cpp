@@ -828,7 +828,7 @@ static void EmitTensorProperties(ByteBuffer& b, Tensor::DType dtype, TensorShard
     PutU8(b, PickleNewFalseOpcode);
     if (shard.propertiesStateSize == TensorShard::StridedPropertiesStateSize)
     {
-        if (shard.hasStrides)
+        if (shard.HasStrides())
         {
             auto const strides = shard.GetStrides();
             if (strides.size() >= 4) { PutU8(b, '('); }

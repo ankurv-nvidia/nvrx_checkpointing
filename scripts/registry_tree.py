@@ -37,10 +37,11 @@ page = _page_module()
 
 _INVALID, _DICT, _SCALAR, _BLOB, _TENSOR, _DTENSOR, _FIXED_BLOB = range(7)
 _REGISTRY_MAGIC = 0x32525453
-_REGISTRY_VERSION = 5
+_REGISTRY_VERSION = 6
 _METADATA_VERSION = 2
 _STRIDED_SHARD_VERSION = 4
 _COMPACT_SHARD_VERSION = 5
+_STRIDE_STATE_VERSION = 6
 _DTYPES = {
     1: "float16",
     2: "bfloat16",
@@ -70,6 +71,7 @@ _TENSOR_PREFIX = struct.Struct("<B7xQQ")
 _DTENSOR_PREFIX = struct.Struct("<IB")
 _SHARD_PREFIX = struct.Struct("<I4xQQ")
 _COMPACT_SHARD_PREFIX = struct.Struct("<I3xBQQ")
+_STRIDE_STATE_SHARD_PREFIX = struct.Struct("<I2xBxQQ")
 _STRIDES = struct.Struct("<4Q")
 _DIM = struct.Struct("<5Q")
 _RANGES = struct.Struct("<9Q")
@@ -195,7 +197,11 @@ def _tensor_value(reader: _Reader) -> _TensorValue:
 
 
 def _shard_value(reader: _Reader, version: int) -> _ShardValue:
-    if version >= _COMPACT_SHARD_VERSION:
+    if version >= _STRIDE_STATE_VERSION:
+        rank, state, _, storage_size = reader.unpack(_STRIDE_STATE_SHARD_PREFIX)
+        if state > _MAX_DIMS + 1:
+            raise ValueError(f"stride state {state} exceeds {_MAX_DIMS + 1}")
+    elif version >= _COMPACT_SHARD_VERSION:
         rank, count, _, storage_size = reader.unpack(_COMPACT_SHARD_PREFIX)
         _ndim(count)
     else:
