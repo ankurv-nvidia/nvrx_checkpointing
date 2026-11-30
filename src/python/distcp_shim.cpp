@@ -274,15 +274,15 @@ static void WriteMetadataImpl(std::string const& outDir, nb::list const& tensors
             if (entry.size() == 3)
             {
                 auto state = nb::cast<nb::tuple>(entry[2]);
-                if (state.size() != TensorShard::LegacyPropertiesStateSize && state.size() != TensorShard::StridedPropertiesStateSize)
+                if (state.size() != TensorShard::Torch214Compat && state.size() != TensorShard::Torch215CompatWithOptStrides)
                 {
                     throw std::runtime_error(fmt::format("distcp_shim: unsupported tensor properties state size {}", state.size()));
                 }
                 shardInfo.propertiesStateSize = static_cast<uint8_t>(state.size());
-                if (state.size() == TensorShard::StridedPropertiesStateSize && !state[TensorShard::LegacyPropertiesStateSize].is_none())
+                if (state.size() == TensorShard::Torch215CompatWithOptStrides && !state[TensorShard::Torch214Compat].is_none())
                 {
                     TensorShard::Dim strides;
-                    for (auto stride : nb::cast<nb::tuple>(state[TensorShard::LegacyPropertiesStateSize]))
+                    for (auto stride : nb::cast<nb::tuple>(state[TensorShard::Torch214Compat]))
                     {
                         strides.push_back(nb::cast<uint64_t>(stride));
                     }

@@ -506,18 +506,15 @@ static void ReadTensorProperties(TensorShard& shard, nb::handle tensor)
 {
     auto properties = CachedTypesGet().checkpointTensorProperties.attr("create_from_tensor")(tensor);
     auto state      = nb::cast<nb::tuple>(properties.attr("__getstate__")());
-    if (state.size() != TensorShard::LegacyPropertiesStateSize && state.size() != TensorShard::StridedPropertiesStateSize)
+    if (state.size() != TensorShard::Torch214Compat && state.size() != TensorShard::Torch215CompatWithOptStrides)
     {
         throw std::runtime_error(fmt::format("Unsupported tensor properties state size {}", state.size()));
     }
     shard.propertiesStateSize = static_cast<uint8_t>(state.size());
-    if (state.size() == TensorShard::StridedPropertiesStateSize && !state[TensorShard::LegacyPropertiesStateSize].is_none())
+    if (state.size() == TensorShard::Torch215CompatWithOptStrides && !state[TensorShard::Torch214Compat].is_none())
     {
         TensorShard::Dim strides;
-        for (auto stride : nb::cast<nb::tuple>(state[TensorShard::LegacyPropertiesStateSize]))
-        {
-            strides.push_back(nb::cast<uint64_t>(stride));
-        }
+        for (auto stride : nb::cast<nb::tuple>(state[TensorShard::Torch214Compat])) { strides.push_back(nb::cast<uint64_t>(stride)); }
         shard.SetStrides(strides);
     }
 }
@@ -716,7 +713,6 @@ static TensorState ShardedTensorState(RankTopology const& topo, nb::str& name, n
     }();
 
     if (!flattenedRange.is_none()) { throwError("flattened_range is not None"); }
-    if (prependAxisNumValue != 0 && !container["axis_fragmentations"].is_none()) { shard.ClearStrides(); }
 
     [&] {
         auto axisFragmentations = container["axis_fragmentations"];

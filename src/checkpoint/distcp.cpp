@@ -826,7 +826,7 @@ static void EmitTensorProperties(ByteBuffer& b, Tensor::DType dtype, TensorShard
     PutU8(b, PickleNewFalseOpcode);
     EmitMemoryFormatContiguousEnum(b);
     PutU8(b, PickleNewFalseOpcode);
-    if (shard.propertiesStateSize == TensorShard::StridedPropertiesStateSize)
+    if (shard.propertiesStateSize == TensorShard::Torch215CompatWithOptStrides)
     {
         auto const strides = shard.GetStrides();
         if (!strides.empty())
@@ -840,7 +840,7 @@ static void EmitTensorProperties(ByteBuffer& b, Tensor::DType dtype, TensorShard
             PutU8(b, 'N');
         }
     }
-    else if (shard.propertiesStateSize != TensorShard::LegacyPropertiesStateSize)
+    else if (shard.propertiesStateSize != TensorShard::Torch214Compat)
     {
         throw std::runtime_error(fmt::format("distcp: unsupported tensor properties state size {}", shard.propertiesStateSize));
     }

@@ -894,7 +894,10 @@ TEST_CASE("state serialization preserves compact tensor stride metadata", "[stat
         shard.sharddim      = ranges;
         shard.device        = DeviceId{"cpu"};
     }
-    for (size_t index = 1; index < shards.size(); ++index) { shards[index].propertiesStateSize = TensorShard::StridedPropertiesStateSize; }
+    for (size_t index = 1; index < shards.size(); ++index)
+    {
+        shards[index].propertiesStateSize = TensorShard::Torch215CompatWithOptStrides;
+    }
     shards[2].SetStrides({});
     CHECK(shards[2] == shards[1]);
     CHECK(std::memcmp(&shards[2], &shards[1], sizeof(TensorShard)) == 0);
@@ -920,7 +923,7 @@ TEST_CASE("state serialization preserves compact tensor stride metadata", "[stat
         REQUIRE(tensor.shards.size() == 1);
         auto const& shard = *tensor.shards.begin();
         CHECK(shard == shards[index]);
-        CHECK(shard.propertiesStateSize == (index == 0 ? TensorShard::LegacyPropertiesStateSize : TensorShard::StridedPropertiesStateSize));
+        CHECK(shard.propertiesStateSize == (index == 0 ? TensorShard::Torch214Compat : TensorShard::Torch215CompatWithOptStrides));
         CHECK(shard.numStrides == (index == 3 ? Tensor::MaxDims : 0));
         CHECK(shard.GetStrides().size() == (index == 3 ? Tensor::MaxDims : 0));
         if (index == 3) { CHECK(std::ranges::equal(shard.GetStrides(), expectedStrides)); }
@@ -954,7 +957,7 @@ TEST_CASE("compact tensor strides clear unused values", "[state][tier1]")
     CHECK(reused == empty);
     CHECK(std::memcmp(&reused, &empty, sizeof(reused)) == 0);
     reused.SetStrides(wideStrides);
-    reused.ClearStrides();
+    reused.SetStrides({});
     CHECK(reused.numStrides == 0);
     CHECK(reused.GetStrides().empty());
     CHECK(reused == empty);

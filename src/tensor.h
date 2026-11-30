@@ -171,9 +171,9 @@ template <> struct std::hash<DeviceId>
 
 struct TensorShard
 {
-    static constexpr size_t  MaxDims                    = 4;
-    static constexpr uint8_t LegacyPropertiesStateSize  = 5;
-    static constexpr uint8_t StridedPropertiesStateSize = 6;
+    static constexpr size_t  MaxDims                      = 4;
+    static constexpr uint8_t Torch214Compat               = 5;
+    static constexpr uint8_t Torch215CompatWithOptStrides = 6;
 
     struct Range
     {
@@ -196,7 +196,7 @@ struct TensorShard
 
     Rank     rank{Rank::Invalid};
     DType    snapshotDtype{DType::Invalid};
-    uint8_t  propertiesStateSize{LegacyPropertiesStateSize};
+    uint8_t  propertiesStateSize{Torch214Compat};
     uint8_t  numStrides{};
     uint8_t  padding{};
     uint64_t handle{};
@@ -217,12 +217,6 @@ struct TensorShard
         strides    = {};
         numStrides = static_cast<uint8_t>(values.size());
         std::ranges::copy(values, strides.begin());
-    }
-
-    void ClearStrides()
-    {
-        strides    = {};
-        numStrides = 0;
     }
 
     bool operator==(TensorShard const& other) const = default;
