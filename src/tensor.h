@@ -197,7 +197,7 @@ struct TensorShard
     Rank     rank{Rank::Invalid};
     DType    snapshotDtype{DType::Invalid};
     uint8_t  propertiesStateSize{LegacyPropertiesStateSize};
-    uint8_t  strideState{};
+    uint8_t  numStrides{};
     uint8_t  padding{};
     uint64_t handle{};
     uint64_t storageSize{};
@@ -206,26 +206,23 @@ struct TensorShard
     DeviceId                      device;    // Only for snapshotting. Try to avoid using it
     std::array<uint64_t, MaxDims> strides{};
 
-    [[nodiscard]] bool HasStrides() const { return strideState != 0; }
-
     [[nodiscard]] std::span<uint64_t const> GetStrides() const
     {
-        if (strideState > MaxDims + 1) { throw std::length_error("Tensor stride state exceeds capacity"); }
-        auto const count = HasStrides() ? static_cast<size_t>(strideState) - 1 : 0;
-        return std::span{strides}.first(count);
+        if (numStrides > MaxDims) { throw std::length_error("Tensor stride count exceeds capacity"); }
+        return std::span{strides}.first(numStrides);
     }
 
     void SetStrides(Dim const& values)
     {
-        strides     = {};
-        strideState = static_cast<uint8_t>(values.size() + 1);
+        strides    = {};
+        numStrides = static_cast<uint8_t>(values.size());
         std::ranges::copy(values, strides.begin());
     }
 
     void ClearStrides()
     {
-        strides     = {};
-        strideState = 0;
+        strides    = {};
+        numStrides = 0;
     }
 
     bool operator==(TensorShard const& other) const = default;

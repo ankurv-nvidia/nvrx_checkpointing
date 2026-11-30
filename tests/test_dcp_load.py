@@ -205,13 +205,24 @@ def test_prepended_expert_axis_keeps_optional_strides(tmp_path: Path, state_size
 
 
 @pytest.mark.parametrize("state_size", _PROPERTY_STATE_SIZES)
-def test_scalar_properties_preserve_empty_strides(tmp_path: Path, state_size: int) -> None:
+@pytest.mark.parametrize("input_strides", [None, ()])
+def test_scalar_properties_normalize_empty_strides(
+    tmp_path: Path, state_size: int, input_strides: tuple[int, ...] | None,
+) -> None:
     scalar = torch.tensor(7.0)
-    properties_state = TensorProperties.create_from_tensor(scalar).__getstate__()[:state_size]
+    properties = TensorProperties.create_from_tensor(scalar)
+    if hasattr(properties, "strides"):
+        assert properties.strides == ()
+        properties.strides = input_strides
+    properties_state = properties.__getstate__()[:state_size]
     metadata = _write_tensor_chunks(tmp_path, (1,), [(scalar, [(0, 1)])], [properties_state])
     expected_properties = TensorProperties()
     expected_properties.__setstate__(properties_state)
+    if hasattr(expected_properties, "strides"):
+        expected_properties.strides = None
     assert metadata.properties == expected_properties
+    assert getattr(metadata.properties, "strides", None) is None
+    assert len(metadata.properties.__getstate__()) == len(TensorProperties().__getstate__())
     loaded = {"weight": torch.zeros(1)}
     dcp.load(loaded, checkpoint_id=tmp_path)
     torch.testing.assert_close(loaded["weight"], scalar.reshape(1))
@@ -253,6 +264,8 @@ def test_registered_tensor_properties_match_dcp_sources(tmp_path: Path) -> None:
             metadata = dcp.FileSystemReader(checkpoint_dir).read_metadata().state_dict_metadata
             for key, tensor in (("dense.weight", current), ("experts.irregular", current), ("scalar", scalar), ("singleton", singleton)):
                 expected = TensorProperties.create_from_tensor(tensor)
+                if key == "scalar" and hasattr(expected, "strides"):
+                    expected.strides = None
                 assert metadata[key].properties == expected
             assert getattr(metadata["experts.weight"].properties, "strides", None) is None
             loaded = {

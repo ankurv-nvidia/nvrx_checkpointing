@@ -37,11 +37,12 @@ page = _page_module()
 
 _INVALID, _DICT, _SCALAR, _BLOB, _TENSOR, _DTENSOR, _FIXED_BLOB = range(7)
 _REGISTRY_MAGIC = 0x32525453
-_REGISTRY_VERSION = 6
+_REGISTRY_VERSION = 7
 _METADATA_VERSION = 2
 _STRIDED_SHARD_VERSION = 4
 _COMPACT_SHARD_VERSION = 5
 _STRIDE_STATE_VERSION = 6
+_STRIDE_COUNT_VERSION = 7
 _DTYPES = {
     1: "float16",
     2: "bfloat16",
@@ -197,7 +198,10 @@ def _tensor_value(reader: _Reader) -> _TensorValue:
 
 
 def _shard_value(reader: _Reader, version: int) -> _ShardValue:
-    if version >= _STRIDE_STATE_VERSION:
+    if version >= _STRIDE_COUNT_VERSION:
+        rank, count, _, storage_size = reader.unpack(_STRIDE_STATE_SHARD_PREFIX)
+        _ndim(count)
+    elif version >= _STRIDE_STATE_VERSION:
         rank, state, _, storage_size = reader.unpack(_STRIDE_STATE_SHARD_PREFIX)
         if state > _MAX_DIMS + 1:
             raise ValueError(f"stride state {state} exceeds {_MAX_DIMS + 1}")

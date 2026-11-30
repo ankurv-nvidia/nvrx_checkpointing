@@ -828,9 +828,9 @@ static void EmitTensorProperties(ByteBuffer& b, Tensor::DType dtype, TensorShard
     PutU8(b, PickleNewFalseOpcode);
     if (shard.propertiesStateSize == TensorShard::StridedPropertiesStateSize)
     {
-        if (shard.HasStrides())
+        auto const strides = shard.GetStrides();
+        if (!strides.empty())
         {
-            auto const strides = shard.GetStrides();
             if (strides.size() >= 4) { PutU8(b, '('); }
             for (auto stride : strides) { checkpoint::distcp::PickleInt(b, stride); }
             PickleTupleClose(b, strides.size());

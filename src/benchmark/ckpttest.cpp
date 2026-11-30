@@ -896,6 +896,8 @@ TEST_CASE("state serialization preserves compact tensor stride metadata", "[stat
     }
     for (size_t index = 1; index < shards.size(); ++index) { shards[index].propertiesStateSize = TensorShard::StridedPropertiesStateSize; }
     shards[2].SetStrides({});
+    CHECK(shards[2] == shards[1]);
+    CHECK(std::memcmp(&shards[2], &shards[1], sizeof(TensorShard)) == 0);
     Tensor::Dim                                 wideStrides;
     std::array<uint64_t, Tensor::MaxDims> const expectedStrides{0, uint64_t{1} << 40, (uint64_t{1} << 63) - 1, 17};
     for (auto const stride : expectedStrides) { wideStrides.push_back(stride); }
@@ -919,7 +921,7 @@ TEST_CASE("state serialization preserves compact tensor stride metadata", "[stat
         auto const& shard = *tensor.shards.begin();
         CHECK(shard == shards[index]);
         CHECK(shard.propertiesStateSize == (index == 0 ? TensorShard::LegacyPropertiesStateSize : TensorShard::StridedPropertiesStateSize));
-        CHECK(shard.HasStrides() == (index >= 2));
+        CHECK(shard.numStrides == (index == 3 ? Tensor::MaxDims : 0));
         CHECK(shard.GetStrides().size() == (index == 3 ? Tensor::MaxDims : 0));
         if (index == 3) { CHECK(std::ranges::equal(shard.GetStrides(), expectedStrides)); }
     }
@@ -946,24 +948,27 @@ TEST_CASE("compact tensor strides clear unused values", "[state][tier1]")
     CHECK(reused.GetStrides()[0] == (uint64_t{1} << 40));
 
     reused.SetStrides({});
-    CHECK(reused.HasStrides());
-    CHECK(reused.GetStrides().empty());
-    reused.ClearStrides();
-    CHECK_FALSE(reused.HasStrides());
+    CHECK(reused.numStrides == 0);
     CHECK(reused.GetStrides().empty());
     TensorShard empty;
     CHECK(reused == empty);
     CHECK(std::memcmp(&reused, &empty, sizeof(reused)) == 0);
+    reused.SetStrides(wideStrides);
+    reused.ClearStrides();
+    CHECK(reused.numStrides == 0);
+    CHECK(reused.GetStrides().empty());
+    CHECK(reused == empty);
+    CHECK(std::memcmp(&reused, &empty, sizeof(reused)) == 0);
 }
 
-TEST_CASE("state serialization rejects an invalid compact stride state", "[state][tier1]")
+TEST_CASE("state serialization rejects an invalid compact stride count", "[state][tier1]")
 {
     StateTree tree(checkpoint::ipc::SessionId{20}, SingleRankTopo());
     AddShardedTensorLeaf(tree, "weight", Tensor::DType::Float32, {2}, Rank{0}, 0x1122334455667788);
     auto const& tensor  = std::get<DTensor>(tree.GetNode(tree.FindNodeByFQN("weight")).data);
     auto const& shard   = *tensor.shards.begin();
     auto        invalid = shard;
-    invalid.strideState = static_cast<uint8_t>(Tensor::MaxDims + 2);
+    invalid.numStrides  = static_cast<uint8_t>(Tensor::MaxDims + 1);
     CHECK_THROWS_AS(invalid.GetStrides(), std::length_error);
     CHECK_THROWS_AS(invalid.AssertShardIsValid(tensor.fulldim), std::length_error);
 
@@ -973,7 +978,7 @@ TEST_CASE("state serialization rejects an invalid compact stride state", "[state
     auto const record = std::string(reinterpret_cast<char const*>(&shard), sizeof(shard));
     auto const offset = bytes.find(record);
     REQUIRE(offset != std::string::npos);
-    bytes[offset + offsetof(TensorShard, strideState)] = static_cast<char>(Tensor::MaxDims + 2);
+    bytes[offset + offsetof(TensorShard, numStrides)] = static_cast<char>(Tensor::MaxDims + 1);
     std::istringstream corrupted(bytes);
     CHECK_THROWS_AS(StateSerDes::Read(corrupted), std::length_error);
 }
