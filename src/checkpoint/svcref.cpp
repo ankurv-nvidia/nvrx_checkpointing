@@ -59,7 +59,7 @@ static void WaitForRemotePeerPing(std::string_view const& peer)
     if (!TryConnectToCheckpointService(peer, 0)) { throw std::runtime_error("Failed to connect to remote peer"); }
 }
 
-static std::atomic<bool>     Activated{false};
+static std::atomic<bool>     Activated{false};           // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 static std::atomic<uint64_t> InProcCounter{0};           // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 static std::atomic<uint64_t> LocalProcCounterCli{0};     // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 static std::atomic<uint64_t> RemoteProcCounterCli{0};    // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
@@ -67,10 +67,8 @@ static std::atomic<uint64_t> LocalProcCounterSrv{0};     // NOLINT(cppcoreguidel
 static std::atomic<uint64_t> RemoteProcCounterSrv{0};    // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
 SvcRef::InProc::InProc()
-{
-    InProcCounter++;
-    Activated = true;
-}
+{ InProcCounter++; }
+
 SvcRef::InProc::~InProc()
 { InProcCounter--; }
 

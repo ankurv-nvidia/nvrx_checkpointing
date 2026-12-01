@@ -10,6 +10,8 @@
 struct SvcRef
 {
     public:
+    static constexpr std::string_view PeerHeader = "X-Native-Ckpt-Peer";
+
     struct InProc
     {
         InProc();

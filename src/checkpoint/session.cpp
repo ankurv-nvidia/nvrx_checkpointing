@@ -229,8 +229,7 @@ void Session::AsyncWorkFinalizeSnapshot_(cipc::Message::FinalizeSnapshot const& 
             }
             // Rank 0 joins last, so the set is now world-size: every shard and the metadata
             // are on disk and the checkpoint is loadable.
-            // This raw marker has a strict schema consumed by CI.
-            INFO("[PERF] Snapshot={} Durable ranks={} | Time(us): activate_to_durable_us={}\n",
+            INFO("[{}][PERF] Snapshot={} Durable ranks={} | Time(us): activate_to_durable_us={}\n",
                  *this,
                  hdr.snapshotId,
                  static_cast<size_t>(topo.worldSize),

@@ -877,6 +877,8 @@ void Server::FinalizeWaitLoop_(tcp_stream stream, cipc::SessionId sessionId, int
 
 void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-function-cognitive-complexity)
 {
+    auto selfRef = SvcRef::AcquireInProc();
+
     boost::beast::flat_buffer buffer;
     // First, read only the headers to determine the endpoint
     boost::beast::http::request_parser<boost::beast::http::empty_body> headerParser;
@@ -1009,7 +1011,7 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
     else if (matches({"api", "peer", "acquireref"}) && getOrPost && (it == segs.end()))
     {
         // Get who the request is from from the headers
-        std::string peer;
+        std::string peer{headers[SvcRef::PeerHeader]};
         if (it != segs.end()) { throw std::invalid_argument("Unexpected URL segments"); }
         boost::beast::http::response<boost::beast::http::string_body> res{boost::beast::http::status::ok, headers.version()};
         res.set(boost::beast::http::field::server, "NativeCheckpointServer");
@@ -1018,10 +1020,10 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         res.prepare_payload();
         boost::beast::http::write(stream, res);
     }
-    else if (matches({"api", "peer", "releaseref"}) && getOrPost && (it == segs.end()))
+    else if (matches({"api", "peer", "releaseref"}) && getOrPost && (it != segs.end()))
     {
         // Get who the request is from from the headers
-        std::string peer;
+        std::string peer{headers[SvcRef::PeerHeader]};
         auto const  token = boost::lexical_cast<uint64_t>(*(it++));
         if (it != segs.end()) { throw std::invalid_argument("Unexpected URL segments"); }
         boost::beast::http::response<boost::beast::http::string_body> res{boost::beast::http::status::ok, headers.version()};
