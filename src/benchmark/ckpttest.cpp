@@ -1546,7 +1546,7 @@ TEST_CASE("selected snapshot registries capture inline scalars during saves", "[
     std::filesystem::remove_all(logDir);
     try
     {
-        RunInprocServer(1);
+        EnsureInprocServer(0);
         StateTree         tree(checkpoint::ipc::SessionId{TestSessionId}, SingleRankTopo());
         StateNode::Scalar counter(int64_t{37});
         tree.AddChild(StateNode::Handle::Root, "counter").data = counter;

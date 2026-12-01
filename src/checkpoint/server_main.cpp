@@ -264,8 +264,8 @@ try
         InstallSignalHandlers();
         fmt::print(stderr, "[native_ckpt:svr][INFO] Daemon started pid={} sid={} ppid={}\n", ::getpid(), ::getsid(0), ::getppid());
         RunServer(index);
+        WaitForAllServersToSpinDown();
         fmt::print(stderr, "[native_ckpt:svr][INFO] Daemon exiting normally pid={}\n", ::getpid());
-        checkpoint::logging::Shutdown();
         return 0;
     } catch (checkpoint::ipc::ErrorAlreadyRunning const& e)
     {

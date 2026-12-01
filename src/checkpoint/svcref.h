@@ -76,11 +76,14 @@ struct SvcRef
     static auto SvrAcquireRemoteProcRef(std::string peer) { return Instance_().SvrAcquireRemoteProcRef_(std::move(peer)); }
     static auto SvrReleaseRemoteProcRef(std::string_view const& peer, uint64_t token) { Instance_().SvrReleaseRemoteProcRef_(peer, token); }
 
-    static void WaitUntilIdle() { Instance_().WaitUntilIdle_(); }
+    static void                   WaitUntilIdle() { Instance_().WaitUntilIdle_(); }
+    [[nodiscard]] static uint64_t Pid() { return Instance_()._pid; }
+    [[nodiscard]] static uint64_t CurrentPid();
 
     private:
     static SvcRef& Instance_();
 
+    uint64_t _pid = SvcRef::CurrentPid();
     // A daemon can acquire both cli and srv references
     // Both must be empty to safely exit or release resources.
     std::mutex                                _mutex;

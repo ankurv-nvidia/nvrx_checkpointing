@@ -169,6 +169,9 @@ void SvcRef::SvrReleaseRemoteProcRef_(std::string_view const& peer, uint64_t tok
     _remoteProcSrv.erase(ref);
 }
 
+uint64_t SvcRef::CurrentPid()
+{ return static_cast<uint64_t>(boost::process::v2::current_pid()); }
+
 SvcRef& SvcRef::Instance_()
 {
     SUPPRESS_WARNINGS_START

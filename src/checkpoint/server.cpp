@@ -9,6 +9,7 @@
 #include "numa_utils.h"
 #include "serdes_utils.h"
 #include "server.h"
+#include "service_client.h"
 #include "session.h"
 #include "shm_ring_buffer.h"
 #include "state.h"
@@ -65,6 +66,8 @@ struct Server
     explicit Server(uint16_t index) : _index(index) {}
     ~Server() { Stop(); }
     CLASS_DELETE_COPY_AND_MOVE(Server);
+
+    [[nodiscard]] uint16_t Index() const { return _index; }
 
     void Start();
     void WaitForShutdown();
@@ -1373,46 +1376,86 @@ Server::DoListen_(boost::asio::ip::tcp::acceptor& acceptor)    // NOLINT(cppcore
 SUPPRESS_WARNINGS_START
 SUPPRESS_CLANG_WARNING("-Wglobal-constructors")
 SUPPRESS_CLANG_WARNING("-Wexit-time-destructors")
-static std::vector<std::unique_ptr<Server>> ServerSingletons;    // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+static std::list<std::unique_ptr<Server>> ServerSingletons;         // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+static std::mutex                         ServerSingletonsMutex;    // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 SUPPRESS_WARNINGS_END
 
-void RunInprocServer(uint16_t nodes)
+// Starts this process's daemon for the index; throws when this process or another one already runs it.
+static void StartServer(uint16_t index)
 {
-    checkpoint::logging::Init();
-    for (uint16_t i = 0; i < nodes; i++)
+    std::scoped_lock lock(ServerSingletonsMutex);
+    for (auto& server : ServerSingletons)
     {
-        INFO("Starting inproc server instance for node={}", i);
-        ServerSingletons.push_back(std::make_unique<Server>(i));
-        ServerSingletons.back()->Start();
+        if (server && server->Index() == index) { throw cipc::ErrorAlreadyRunning(); }
     }
-    INFO("Inproc server started.");
-    std::fflush(stderr);
+    auto server = std::make_unique<Server>(index);
+    server->Start();
+    ServerSingletons.push_back(std::move(server));
+}
+
+// Serves the daemon until its references drain, then destroys it, so its slot frees only once it is gone.
+void WaitForAllServersToSpinDown()
+{
+    while (true)
+    {
+        Server* server = nullptr;
+        {
+            std::scoped_lock lock(ServerSingletonsMutex);
+            if (ServerSingletons.empty()) { break; }
+            server = ServerSingletons.front().get();
+        }
+        server->WaitForShutdown();
+        std::scoped_lock lock(ServerSingletonsMutex);
+        if (ServerSingletons.front().get() == server) { ServerSingletons.pop_front(); }
+    }
+}
+
+void EnsureInprocServer(uint16_t index)
+{
+    struct InProcWaitForSpinDown    // NOLINT
+    {
+        ~InProcWaitForSpinDown() { WaitForAllServersToSpinDown(); }
+    };
+
+    auto const deadline = std::chrono::steady_clock::now() + ServerWaitTimeout;
+    while (true)
+    {
+        if (TryConnectToCheckpointService(LocalSvrPeer, index)) { return; }
+        try
+        {
+            StartServer(index);
+            INFO("Hosting the checkpoint server for peer index={} in process {}", index, SvcRef::CurrentPid());
+            // First used once a daemon has started, so its exit-time wait precedes the teardown of what the daemon uses.
+            SUPPRESS_WARNINGS_START
+            SUPPRESS_CLANG_WARNING("-Wexit-time-destructors")
+            static InProcWaitForSpinDown AutoWaitForSpinDown;
+            SUPPRESS_WARNINGS_END
+            return;
+        } catch (cipc::ErrorAlreadyRunning const&)
+        {
+            if (TryConnectToCheckpointService(LocalSvrPeer, index)) { return; }
+        }
+        if (std::chrono::steady_clock::now() >= deadline)
+        {
+            throw std::runtime_error(fmt::format("No checkpoint service for peer index {} became available", index));
+        }
+        std::this_thread::sleep_for(IntervalBetweenRetries);
+    }
 }
 
 void RunServer(uint16_t index)    // NOLINT(misc-use-internal-linkage)
 {
     SetThreadName("ncs:main");
-    Server server(index);
-    server.Start();
+    StartServer(index);
 
     // Signal to the launching process (SvcPing) that we are ready to accept connections.
     fmt::print(stdout, "READY\n");
     std::fflush(stdout);
-
-    server.WaitForShutdown();
-}
-
-void SpinDownAllInprocServers()
-{
-    for (auto const& server : ServerSingletons)
-    {
-        if (server) { server->Stop(); }
-    }
-    ServerSingletons.clear();
 }
 
 void QueryServerSessions(ServerSessionCallback callback, void* cbData)
 {
+    std::scoped_lock lock(ServerSingletonsMutex);
     for (auto& server : ServerSingletons)
     {
         if (server) { server->QuerySessions(callback, cbData); }
