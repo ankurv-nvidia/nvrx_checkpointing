@@ -456,9 +456,14 @@ void Server::Stop()
     if (!wasRunning) { return; }
 
     // The last telemetry reaches the coordinator before the sessions, which hold its references, are destroyed.
-    checkpoint::telemetry::Shutdown();
     checkpoint::logging::Shutdown();
+    checkpoint::telemetry::Shutdown();
 
+    _ioc.stop();
+    for (auto& t : _threads)
+    {
+        if (t.joinable()) { t.join(); }
+    }
     boost::system::error_code ec;
     for (auto& acceptor : _tcpAcceptors)
     {
@@ -471,12 +476,7 @@ void Server::Stop()
         _handlerPool->stop();
         _handlerPool->join();
     }
-    // Reset the session so they wait for the async ops to finish
-    _ioc.stop();
-    for (auto& t : _threads)
-    {
-        if (t.joinable()) { t.join(); }
-    }
+
     {
         std::scoped_lock<std::mutex> lock(_mutex);
         _msgQueue.clear();

@@ -579,6 +579,9 @@ void Session::Handle(cipc::Message::ActivateSnapshot const& hdr, std::span<char 
             });
         }
     }
+    // The coordinator can take long to answer, so its reference is acquired before the session is locked.
+    std::shared_ptr<SvcRef::RemoteProcCli> coordinatorSvcRef;
+    if (!IsCoordinatorPeer()) { coordinatorSvcRef = SvcRef::CliAcquireRemoteProc(topo.peers[0]); }
     bool                                  beginDurableSpan = false;
     std::chrono::system_clock::time_point durableStartedAt;
     {
@@ -614,7 +617,8 @@ void Session::Handle(cipc::Message::ActivateSnapshot const& hdr, std::span<char 
         snapshotState->startedAt        = hdr.startedAt;
         snapshotState->snapshotData     = ByteStorage(payloadSize);
         snapshotState->selfSvcRef       = SvcRef::AcquireInProc();
-        if (!IsCoordinatorPeer()) { snapshotState->coordinatorSvcRef = SvcRef::CliAcquireRemoteProc(topo.peers[0]); }
+        if (!IsCoordinatorPeer()) { snapshotState->coordinatorSvcRef = std::move(coordinatorSvcRef); }
+        if (!IsCoordinatorPeer() && !snapshot->complete && !snapshot->durableSvcRef) { snapshot->durableSvcRef = SvcRef::AcquireInProc(); }
         snapshot->snapshotStateForRank.emplace(hdr.globalRank, std::move(snapshotState));
     }
     if (beginDurableSpan && IsCoordinatorPeer())
