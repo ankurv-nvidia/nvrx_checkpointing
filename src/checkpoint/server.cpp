@@ -382,8 +382,6 @@ void Server::HandleMessage(cipc::Message::Header const& hdr, std::span<char cons
 
 void Server::Stop()
 {
-    checkpoint::logging::Shutdown();
-    checkpoint::telemetry::Shutdown();
     bool wasRunning = false;
     {
         std::scoped_lock lock(_mutex);
@@ -456,6 +454,10 @@ void Server::Stop()
     }
 
     if (!wasRunning) { return; }
+
+    // The last telemetry reaches the coordinator before the sessions, which hold its references, are destroyed.
+    checkpoint::telemetry::Shutdown();
+    checkpoint::logging::Shutdown();
 
     boost::system::error_code ec;
     for (auto& acceptor : _tcpAcceptors)
