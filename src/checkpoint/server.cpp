@@ -71,7 +71,6 @@ struct Server
     bool AllSessionsComplete();
     bool HasSessionsAndAllSessionsComplete();
     void WaitForShutdown();
-    void Ping();
     void HandleMessage(cipc::Message::Header const& hdr, std::span<char const> buf);
     void Stop();
     void QuerySessions(ServerSessionCallback callback, void* cbData);
@@ -188,6 +187,17 @@ using BufStream = boost::iostreams::stream<boost::iostreams::array_source>;
 
 void Server::Start()
 {
+    {
+        std::scoped_lock lock(_mutex);
+        _stopRequested = false;
+        if (_running) { return; }
+        _running = true;
+        _ioc.restart();
+        // An election loser throws here, before logging, telemetry or threads start.
+        StartTcpListener_(checkpoint::config::GetConfigValue<checkpoint::config::ServerTcpReusePort>(),
+                          checkpoint::config::GetConfigValue<checkpoint::config::ServerTcpAcceptors>());
+    }
+
     checkpoint::logging::Init();
     checkpoint::telemetry::Init();
     checkpoint::config::OtelConfig const otelConfig;
@@ -201,20 +211,9 @@ void Server::Start()
     }
 
     std::scoped_lock lock(_mutex);
-    _stopRequested = false;
-    if (_running) { return; }
-    _ioc.restart();
-
-    auto const handlerThreads     = checkpoint::config::GetConfigValue<checkpoint::config::ServerHandlerThreads>();
-    auto const reusePort          = checkpoint::config::GetConfigValue<checkpoint::config::ServerTcpReusePort>();
-    auto const acceptorCount      = checkpoint::config::GetConfigValue<checkpoint::config::ServerTcpAcceptors>();
-    auto const maxActiveSnapshots = checkpoint::config::GetConfigValue<checkpoint::config::ServerMaxActiveSnapshots>();
-    // static_cast<void>(checkpoint::config::GetConfigValue<checkpoint::config::ShmRingBufferWriteTimeoutSeconds>());
-
-    _maxActiveSnapshots = maxActiveSnapshots;
-    _handlerPool        = std::make_unique<boost::asio::thread_pool>(handlerThreads);
-    StartTcpListener_(reusePort, acceptorCount);
-    _running = true;
+    _maxActiveSnapshots = checkpoint::config::GetConfigValue<checkpoint::config::ServerMaxActiveSnapshots>();
+    _handlerPool
+        = std::make_unique<boost::asio::thread_pool>(checkpoint::config::GetConfigValue<checkpoint::config::ServerHandlerThreads>());
     StartTcpAcceptors_();
 }
 
@@ -628,7 +627,11 @@ void Server::NotifyWriteCkptComplete_(cipc::SessionId                           
                                                  onCoordinator ? fmt::format("rank={} WriteCkpt failed: {}", fromRank, failure)
                                                                : std::move(failure));
                                          }
-                                         if (!onCoordinator) { snapshot.complete = true; }
+                                         if (!onCoordinator)
+                                         {
+                                             snapshot.complete = true;
+                                             snapshot.durableSvcRef.reset();
+                                         }
                                      });
 }
 
@@ -1272,9 +1275,10 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         res.prepare_payload();
         boost::beast::http::write(stream, res);
     }
-    else if (matches({"api", "releaselocalref"}) && getOrPost && (it == segs.end()))
+    else if (matches({"api", "releaselocalref"}) && getOrPost && (it != segs.end()))
     {
-        auto const pid   = boost::lexical_cast<uint64_t>(*(it++));
+        auto const pid = boost::lexical_cast<uint64_t>(*(it++));
+        if (it == segs.end()) { throw std::invalid_argument("Releasing a local reference requires a token"); }
         auto const token = boost::lexical_cast<uint64_t>(*(it++));
         if (it != segs.end()) { throw std::invalid_argument("Unexpected snapshot plan URL segments"); }
         boost::beast::http::response<boost::beast::http::string_body> res{boost::beast::http::status::ok, headers.version()};

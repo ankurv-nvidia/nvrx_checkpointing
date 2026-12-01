@@ -69,6 +69,9 @@ struct Session
         std::unordered_set<checkpoint::ipc::Rank> writeCkptCompletedRanks;
         bool                                      complete{false};
         std::vector<std::string>                  failures;    // complete && failure.empty() implies success
+
+        // Dont spin down until we receive the coordinator's message signaling durability
+        std::shared_ptr<SvcRef::InProc> durableSvcRef;
     };
 
     Server* const                         server;
