@@ -67,9 +67,6 @@ struct Server
     CLASS_DELETE_COPY_AND_MOVE(Server);
 
     void Start();
-    bool AllSessionsComplete(std::scoped_lock<std::mutex> const& /* lock */);
-    bool AllSessionsComplete();
-    bool HasSessionsAndAllSessionsComplete();
     void WaitForShutdown();
     void HandleMessage(cipc::Message::Header const& hdr, std::span<char const> buf);
     void Stop();
@@ -104,7 +101,6 @@ struct Server
     void ReceiveLocalRegistry_(cipc::SessionId sessionId, std::string_view const& buf);
     void ActivateSession_(cipc::SessionId sessionId, uint32_t numActiveSnapshots, std::string_view const& buf);
 
-    void SpinDownWaitLoop_(tcp_stream stream);
     void FinalizeWaitLoop_(tcp_stream stream, cipc::SessionId sessionId, int64_t iteration);
     void HandleRequest_(tcp_stream& stream);
 
@@ -143,8 +139,6 @@ struct Server
     std::vector<cipc::MsgQueue*> _msgQueue;
     bool                         _running{false};
     std::vector<std::thread>     _threads;
-    // Live spin-down waiter threads, each holding one client connection open until idle.
-    std::vector<std::thread> _spinDownThreads;
     // Live wait-for-ckpt-finalize handlers, one per client wait connection. Reaped when new waits
     // arrive and drained on Stop().
     std::vector<std::future<void>> _finalizeWaits;
@@ -152,7 +146,6 @@ struct Server
     boost::asio::io_context                     _ioc;
     std::vector<boost::asio::ip::tcp::acceptor> _tcpAcceptors;
 
-    // Held across Stop()/Start() cycles so a rival daemon cannot elect itself mid-teardown.
     std::unique_ptr<bip::file_lock> _instanceLock;
 
     // Connection handlers run here, off the accept loop. Declared after _ioc so it is
@@ -191,9 +184,7 @@ void Server::Start()
         std::scoped_lock lock(_mutex);
         _stopRequested = false;
         if (_running) { return; }
-        _running = true;
         _ioc.restart();
-        // An election loser throws here, before logging, telemetry or threads start.
         StartTcpListener_(checkpoint::config::GetConfigValue<checkpoint::config::ServerTcpReusePort>(),
                           checkpoint::config::GetConfigValue<checkpoint::config::ServerTcpAcceptors>());
     }
@@ -214,6 +205,7 @@ void Server::Start()
     _maxActiveSnapshots = checkpoint::config::GetConfigValue<checkpoint::config::ServerMaxActiveSnapshots>();
     _handlerPool
         = std::make_unique<boost::asio::thread_pool>(checkpoint::config::GetConfigValue<checkpoint::config::ServerHandlerThreads>());
+    _running = true;
     StartTcpAcceptors_();
 }
 
@@ -298,23 +290,6 @@ void Server::InitializeShm_(RankTopology const& topo, Rank rank, uint64_t snapsh
     });
     queueReady.wait();
     if (initFailure) { std::rethrow_exception(initFailure); }
-}
-
-bool Server::AllSessionsComplete(std::scoped_lock<std::mutex> const& /* lock */)
-{
-    return std::ranges::all_of(_activeSessions, [](auto const& pair) { return pair.second->AllSnapshotsComplete(); });
-}
-
-bool Server::AllSessionsComplete()
-{
-    std::scoped_lock<std::mutex> lock(_mutex);
-    return AllSessionsComplete(lock);
-}
-
-bool Server::HasSessionsAndAllSessionsComplete()
-{
-    std::scoped_lock<std::mutex> lock(_mutex);
-    return !_activeSessions.empty() && AllSessionsComplete(lock);
 }
 
 void Server::WaitForShutdown()
@@ -419,17 +394,6 @@ void Server::Stop()
         for (auto const& msgQueue : _msgQueue)
         {
             if (msgQueue != nullptr) { msgQueue->Stop(); }
-        }
-    }
-    {
-        std::vector<std::thread> spinThreads;
-        {
-            std::scoped_lock lock(_mutex);
-            spinThreads.swap(_spinDownThreads);
-        }
-        for (auto& t : spinThreads)
-        {
-            if (t.joinable()) { t.join(); }
         }
     }
     {
@@ -746,68 +710,6 @@ void Server::ReceiveLocalStateRegistry_(cipc::SessionId const&                  
         session = item->second.get();
     }
     session->HandleLocalStateRegistry(fromRank, std::move(registry));
-}
-
-void Server::SpinDownWaitLoop_(tcp_stream stream)
-{
-    SetThreadName("ncs:spindown");
-    static constexpr auto HeartbeatInterval = 2s;
-    // The bounded wait prevents a wedged server from hanging a caller forever.
-
-    auto const deadline = PerfClock::now() + std::chrono::duration_cast<PerfClock::duration>(ServerWaitTimeout);
-
-    // No deadline on the synchronous writes; the heartbeat cadence, not a socket timeout,
-    // bounds how long we hold the connection.
-    stream.expires_never();
-
-    boost::system::error_code ec;
-    // NOLINTNEXTLINE(readability-magic-numbers)
-    boost::beast::http::response<boost::beast::http::empty_body> res{boost::beast::http::status::ok, 11};
-    res.set(boost::beast::http::field::server, "NativeCheckpointServer");
-    res.chunked(true);
-    boost::beast::http::response_serializer<boost::beast::http::empty_body> sr{res};
-    boost::beast::http::write_header(stream, sr, ec);
-
-    bool hardStop = false;
-    while (!ec)
-    {
-        if (AllSessionsComplete()) { break; }
-        if (_stopRequested) { break; }    // another path already began shutdown
-        if (PerfClock::now() >= deadline)
-        {
-            hardStop = true;
-            break;
-        }
-        // A non-empty chunk keeps the client read alive while we wait for idle. The body
-        // is opaque to the caller, which only inspects the status line.
-        static constexpr std::string_view Heartbeat = " ";
-        boost::asio::write(stream.socket(), boost::beast::http::make_chunk(boost::asio::buffer(Heartbeat)), ec);
-        if (ec) { break; }    // client hung up — stop heartbeating, still spin down below
-        std::this_thread::sleep_for(HeartbeatInterval);
-    }
-
-    if (hardStop)
-    {
-        ERR("[{}] spindown timed out before idle; hard-stopping (aborting in-flight work)", *this);
-        std::scoped_lock lock(_mutex);
-        for (auto& session : _activeSessions)
-        {
-            std::scoped_lock slock(session.second->mutex);
-            session.second->stopRequested = true;
-        }
-    }
-    else
-    {
-        INFO("[{}] spindown: all sessions idle; spinning down", *this);
-    }
-
-    // Final empty "{}" payload, matching the hard-stop reply, then the terminating chunk.
-    static constexpr std::string_view Final = "{}";
-    boost::asio::write(stream.socket(), boost::beast::http::make_chunk(boost::asio::buffer(Final)), ec);
-    boost::asio::write(stream.socket(), boost::beast::http::make_chunk_last(), ec);
-    TryCleanShutdown(stream);
-
-    _stopRequested = true;    // WaitForShutdown observes this and calls Stop()
 }
 
 // A dedicated waiter keeps peer completion requests progressing during the global durability wait.
