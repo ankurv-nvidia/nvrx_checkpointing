@@ -6,8 +6,6 @@
 #include <filesystem>
 #include <string_view>
 
-// Starts the checkpoint server, prints "READY\n" to stdout when the port is bound,
-// then blocks until a shutdown is triggered (either by message or inactivity timeout).
 void RunServer(uint16_t index);
 void WaitForAllServersToSpinDown();
 void EnsureInprocServer(uint16_t index);

@@ -100,7 +100,7 @@ SvcRef::LocalProcCli::~LocalProcCli()
     // TODO_NOMERGE: Send a decrement-ref-count msg to LocalSrvPeer along with the stored tag
 }
 
-SvcRef::RemoteProcCli::RemoteProcCli(std::string peerIn) : peer(std::move(peerIn))
+SvcRef::RemoteProcCli::RemoteProcCli(std::string remotePeer, std::string /* self */) : peer(std::move(remotePeer))
 {
     if (RemoteProcCounterCli == 0) { WaitForRemotePeerPing(peer); }    // Assuming 0 as the server index for simplicity
     RemoteProcCounterCli++;
@@ -125,10 +125,10 @@ std::shared_ptr<SvcRef::LocalProcCli> SvcRef::CliAcquireLocalProc_(uint16_t serv
     return std::make_shared<SvcRef::LocalProcCli>(serverIndex);
 }
 
-std::shared_ptr<SvcRef::RemoteProcCli> SvcRef::CliAcquireRemoteProc_(std::string peer)
+std::shared_ptr<SvcRef::RemoteProcCli> SvcRef::CliAcquireRemoteProc_(std::string remotePeer, std::string self)
 {
     std::scoped_lock lock(_mutex);
-    return std::make_shared<SvcRef::RemoteProcCli>(std::move(peer));
+    return std::make_shared<SvcRef::RemoteProcCli>(std::move(remotePeer), std::move(self));
 }
 
 uint64_t SvcRef::SvrAcquireLocalProcRef_(uint64_t pid)

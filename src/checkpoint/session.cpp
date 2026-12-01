@@ -125,7 +125,6 @@ void Session::AsyncWorkFinalizeSnapshot_(cipc::Message::FinalizeSnapshot const& 
         auto*            snapshotPtr1      = snapshots.at(hdr.snapshotId).get();
         auto*            snapshotStatePtr1 = snapshotPtr1->snapshotStateForRank.at(hdr.globalRank).get();
         assert(snapshotStatePtr1->selfSvcRef);
-        assert(snapshotStatePtr1->coordinatorSvcRef);
         auto svcRef1    = std::move(snapshotStatePtr1->selfSvcRef);
         auto crdSvcRef1 = std::move(snapshotStatePtr1->coordinatorSvcRef);
         return std::tuple{snapshotPtr1, snapshotStatePtr1, std::move(svcRef1), std::move(crdSvcRef1)};
@@ -425,7 +424,7 @@ void Session::RelayGlobalRegistryToPeers(std::string_view const& registry, size_
 }
 
 Session::Session(Server* serverIn LFTBND, cipc::SessionId sessionIdIn, std::filesystem::path workDirIn, RankTopology topoIn) :
-    server(serverIn), sessionId(sessionIdIn), topo(std::move(topoIn)), workDir(std::move(workDirIn))
+    server(serverIn), sessionId(sessionIdIn), topo(std::move(topoIn)), selfPeer(topo.peers[PeerIndex()]), workDir(std::move(workDirIn))
 { sessionState.selfSvcRef = SvcRef::AcquireInProc(); }
 
 Session::Snapshot& Session::GetSnapshot_(cipc::SnapshotId snapshotId) LFTBND
@@ -580,7 +579,7 @@ void Session::Handle(cipc::Message::ActivateSnapshot const& hdr, std::span<char 
     }
     // The coordinator can take long to answer, so its reference is acquired before the session is locked.
     std::shared_ptr<SvcRef::RemoteProcCli> coordinatorSvcRef;
-    if (!IsCoordinatorPeer()) { coordinatorSvcRef = SvcRef::CliAcquireRemoteProc(topo.peers[0]); }
+    if (!IsCoordinatorPeer()) { coordinatorSvcRef = SvcRef::CliAcquireRemoteProc(topo.peers[0], selfPeer); }
     bool                                  beginDurableSpan = false;
     std::chrono::system_clock::time_point durableStartedAt;
     {
@@ -691,8 +690,15 @@ static void FailPlanning(Session& session, std::string failure)
     if (session.stopRequested) { return; }
     ERR("[{}] Snapshot planning failed: {}", session, session.sessionState.planningFailure);
     auto const message = session.sessionState.planningFailure;
-    session.asyncTasks.emplace_back(
-        std::async(std::launch::async, [&session, message, selfSvcRef = std::move(session.sessionState.selfSvcRef)] mutable {
+    session.asyncTasks.emplace_back(std::async(
+        std::launch::async,
+        [&session,
+         message,
+         selfSvcRefIn        = std::move(session.sessionState.selfSvcRef),
+         coordinatorSvcRefIn = std::move(session.sessionState.coordinatorSvcRef)] mutable {
+            // The references end with the task, not with the future that keeps the task's captures.
+            auto const         selfSvcRef        = std::move(selfSvcRefIn);
+            auto const         coordinatorSvcRef = std::move(coordinatorSvcRefIn);
             std::ostringstream result;
             serdes::WriteBlobWithSize<uint32_t>(result, message);
             auto const body      = result.str();
@@ -720,6 +726,7 @@ try
             std::scoped_lock lock(mutex);
             sessionState.planningFailure = std::move(failure);
             sessionState.selfSvcRef.reset();
+            sessionState.coordinatorSvcRef.reset();
         }
         return;
     }
@@ -901,8 +908,8 @@ try
     sessionState.globalRegistry          = std::move(globalRegistry);
     sessionState.snapshotRegistryForRank = std::move(registries);
     sessionState.planningReady           = true;
-    // Planning holds the session's own reference until here; each snapshot holds one from its activation.
     sessionState.selfSvcRef.reset();
+    sessionState.coordinatorSvcRef.reset();
 } catch (std::exception const& error) { FailPlanning(*this, error.what()); }
 
 void Session::HandleLocalStateRegistry(Rank recvRank, std::shared_ptr<StateTree> const& registry)
@@ -1002,7 +1009,8 @@ void Session::HandleLocalStateRegistry(Rank recvRank, std::shared_ptr<StateTree>
         }
         sessionState.planningStarted = true;
         auto globalRegistry          = sessionState.globalRegistry;
-        asyncTasks.emplace_back(std::async(std::launch::async, [this, globalRegistry] {
+        asyncTasks.emplace_back(std::async(std::launch::async, [this, globalRegistry, ref = sessionState.selfSvcRef] mutable {
+            auto const selfSvcRef = std::move(ref);
             try
             {
                 globalRegistry->FinalizeRegistry();
@@ -1063,9 +1071,16 @@ try
     if (IsCoordinatorPeer()) { HandleLocalStateRegistry(rank, registry); }
     else
     {
+        bool linked = false;    // Needed to make sure the coordinator reference doesnt happen while holding the lock
         {
             std::scoped_lock lock(mutex);
-            if (!sessionState.coordinatorSvcRef) { sessionState.coordinatorSvcRef = SvcRef::CliAcquireRemoteProc(topo.peers[0]); }
+            linked = sessionState.coordinatorSvcRef != nullptr;
+        }
+        if (!linked)
+        {
+            auto             reference = SvcRef::CliAcquireRemoteProc(topo.peers[0], selfPeer);
+            std::scoped_lock lock(mutex);
+            if (!sessionState.coordinatorSvcRef) { sessionState.coordinatorSvcRef = std::move(reference); }
         }
         // Send to coordinator
         std::ostringstream body;

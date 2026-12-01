@@ -1211,9 +1211,12 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         std::scoped_lock lock(_mutex);
         std::erase_if(_finalizeWaits,
                       [](std::future<void>& f) { return f.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
-        _finalizeWaits.emplace_back(std::async(std::launch::async, [this, s = std::move(stream), sessionId, iteration] mutable {
-            FinalizeWaitLoop_(std::move(s), sessionId, iteration);
-        }));
+        _finalizeWaits.emplace_back(
+            std::async(std::launch::async, [this, s = std::move(stream), sessionId, iteration, ref = std::move(selfRef)] mutable {
+                // The waiter answers the request, so the request's reference ends with the waiter rather than its stored future.
+                auto const selfRef1 = std::move(ref);
+                FinalizeWaitLoop_(std::move(s), sessionId, iteration);
+            }));
     }
     else if ((url.path() == "/v1/traces" || url.path() == "/v1/metrics" || url.path() == "/v1/logs")
              && headers.method() == boost::beast::http::verb::post)

@@ -29,7 +29,7 @@ struct SvcRef
     };
     struct RemoteProcCli
     {
-        RemoteProcCli(std::string peer);
+        RemoteProcCli(std::string remotePeer, std::string self);
         ~RemoteProcCli();
         CLASS_DEFAULT_COPY_AND_MOVE(RemoteProcCli);
         uint64_t    token{};
@@ -58,7 +58,7 @@ struct SvcRef
     private:
     std::shared_ptr<InProc>        AcquireInProc_();
     std::shared_ptr<LocalProcCli>  CliAcquireLocalProc_(uint16_t serverIndex);
-    std::shared_ptr<RemoteProcCli> CliAcquireRemoteProc_(std::string peer);
+    std::shared_ptr<RemoteProcCli> CliAcquireRemoteProc_(std::string remotePeer, std::string self);
 
     uint64_t SvrAcquireLocalProcRef_(uint64_t pid);
     void     SvrReleaseLocalProcRef_(uint64_t pid, uint64_t token);
@@ -69,7 +69,8 @@ struct SvcRef
     public:
     static auto AcquireInProc() { return Instance_().AcquireInProc_(); }
     static auto CliAcquireLocalProc(uint16_t serverIndex) { return Instance_().CliAcquireLocalProc_(serverIndex); }
-    static auto CliAcquireRemoteProc(std::string peer) { return Instance_().CliAcquireRemoteProc_(std::move(peer)); }
+    static auto CliAcquireRemoteProc(std::string remotePeer, std::string self)
+    { return Instance_().CliAcquireRemoteProc_(std::move(remotePeer), std::move(self)); }
 
     static auto SvrAcquireLocalProcRef(uint64_t pid) { return Instance_().SvrAcquireLocalProcRef_(pid); }
     static void SvrReleaseLocalProcRef(uint64_t pid, uint64_t token) { Instance_().SvrReleaseLocalProcRef_(pid, token); }

@@ -77,6 +77,7 @@ struct Session
     Server* const                         server;
     checkpoint::ipc::SessionId const      sessionId{checkpoint::ipc::SessionId::Invalid};
     RankTopology const                    topo;
+    std::string const                     selfPeer;
     std::filesystem::path const           workDir;
     std::chrono::system_clock::time_point start = std::chrono::system_clock::now();
 
