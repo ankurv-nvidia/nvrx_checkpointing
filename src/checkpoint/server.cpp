@@ -140,7 +140,6 @@ struct Server
     uint16_t   _index{};
     std::mutex _mutex;
 
-    PerfClock::time_point        _lastPingTime{PerfClock::now()};
     std::atomic<bool>            _stopRequested{false};
     std::vector<cipc::MsgQueue*> _msgQueue;
     bool                         _running{false};
@@ -321,22 +320,8 @@ bool Server::HasSessionsAndAllSessionsComplete()
 
 void Server::WaitForShutdown()
 {
-    auto const autoShutdownTimeout
-        = std::chrono::seconds{checkpoint::config::GetConfigValue<checkpoint::config::ServerAutoShutdownTimeoutSeconds>()};
-    while (true)
-    {
-        auto const autoShutdown
-            = autoShutdownTimeout != 0s && (_lastPingTime + autoShutdownTimeout) < PerfClock::now() && HasSessionsAndAllSessionsComplete();
-        if (_stopRequested || autoShutdown) { break; }
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-    }
+    SvcRef::WaitUntilIdle();
     Stop();
-}
-
-void Server::Ping()
-{
-    std::scoped_lock lock(_mutex);
-    _lastPingTime = PerfClock::now();
 }
 
 void Server::HandleMessage(cipc::Message::Header const& hdr, std::span<char const> buf)
@@ -345,7 +330,6 @@ void Server::HandleMessage(cipc::Message::Header const& hdr, std::span<char cons
     {
     case cipc::Message::Type::Ping:
     {
-        Ping();
         return;
     }
     case cipc::Message::Type::Shutdown:
@@ -528,8 +512,7 @@ void Server::QuerySessions(ServerSessionCallback callback, void* cbData)
 Session& Server::SessionById_(cipc::SessionId sessionId) LFTBND
 {
     std::scoped_lock lock(_mutex);
-    _lastPingTime = PerfClock::now();
-    auto it       = _activeSessions.find(sessionId);
+    auto             it = _activeSessions.find(sessionId);
     if (it == _activeSessions.end())
     {
         throw std::runtime_error(fmt::format("[native_ckpt:svr][{}][ERROR] Session id={} not found", *this, sessionId));
@@ -652,7 +635,6 @@ void Server::NotifyWriteCkptComplete_(cipc::SessionId                           
 void Server::ActivateSession_(cipc::SessionId sessionId, uint32_t numActiveSnapshots, std::string_view const& buf)
 {
     std::unique_lock lock(_mutex);
-    _lastPingTime = PerfClock::now();
 
     BufStream bufStream{buf.data(), buf.size()};
     auto      workDirStr    = serdes::ReadBlobWithSize<uint16_t>(bufStream);
@@ -1030,8 +1012,6 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         res.body()       = fmt::format("{}", token);
         res.prepare_payload();
         boost::beast::http::write(stream, res);
-
-        Ping();
     }
     else if (matches({"api", "peer", "releaseref"}) && getOrPost && (it == segs.end()))
     {
@@ -1045,7 +1025,6 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         res.body() = fmt::format("{}", token);
         res.prepare_payload();
         boost::beast::http::write(stream, res);
-        Ping();
     }
     else if (matches({"api", "activatesession"}) && headers.method() == boost::beast::http::verb::post && (it != segs.end()))
     {
@@ -1074,7 +1053,6 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         res.keep_alive(keepAlive);
         res.prepare_payload();
         boost::beast::http::write(stream, res);
-        Ping();
     }
     else if (matches({"api", "activate-snapshot"}) && headers.method() == boost::beast::http::verb::post)
     {
@@ -1121,7 +1099,6 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         response.keep_alive(keepAlive);
         response.prepare_payload();
         boost::beast::http::write(stream, response);
-        Ping();
     }
     else if (matches({"api", "localstateregistry"}) && headers.method() == boost::beast::http::verb::post && (it != segs.end()))
     {
@@ -1152,7 +1129,6 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         res.keep_alive(keepAlive);
         res.prepare_payload();
         boost::beast::http::write(stream, res);
-        Ping();
     }
     else if (matches({"api", "shmqueue"}) && headers.method() == boost::beast::http::verb::post)
     {
@@ -1185,7 +1161,6 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         response.keep_alive(keepAlive);
         response.prepare_payload();
         boost::beast::http::write(stream, response);
-        Ping();
     }
     else if (matches({"api", "snapshot-plan"}) && getOrPost && it != segs.end())
     {
@@ -1285,9 +1260,8 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         res.body() = "{}";
         res.prepare_payload();
         boost::beast::http::write(stream, res);
-        Ping();
     }
-    else if (matches({"api", "acquirelocalref"}) && getOrPost && (it == segs.end()))
+    else if (matches({"api", "acquirelocalref"}) && getOrPost && (it != segs.end()))
     {
         auto const pid = boost::lexical_cast<uint64_t>(*(it++));
         if (it != segs.end()) { throw std::invalid_argument("Unexpected snapshot plan URL segments"); }
@@ -1297,8 +1271,6 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         res.body()       = fmt::format("{}", token);
         res.prepare_payload();
         boost::beast::http::write(stream, res);
-
-        Ping();
     }
     else if (matches({"api", "releaselocalref"}) && getOrPost && (it == segs.end()))
     {
@@ -1311,35 +1283,6 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         res.body() = fmt::format("{}", token);
         res.prepare_payload();
         boost::beast::http::write(stream, res);
-        Ping();
-    }
-    else if (matches({"api", "stop"}) && getOrPost && (it == segs.end()))
-    {
-        // Reply OK first, then signal shutdown via the flag that WaitForShutdown polls.
-        // We can't call Stop() inline: it joins _threads and we're running on one of them.
-        boost::beast::http::response<boost::beast::http::string_body> res{boost::beast::http::status::ok, headers.version()};
-        res.set(boost::beast::http::field::server, "NativeCheckpointServer");
-        res.keep_alive(headers.keep_alive());
-        res.body() = "{}";
-        res.prepare_payload();
-        boost::beast::http::write(stream, res);
-        _stopRequested = true;
-        {
-            for (auto& session : _activeSessions)
-            {
-                std::scoped_lock lock(session.second->mutex);
-                session.second->stopRequested = true;
-            }
-        }
-    }
-    else if (matches({"api", "spindown"}) && getOrPost)
-    {
-        if (it != segs.end()) { throw std::invalid_argument("Unexpected extra URL segments in spindown endpoint"); }
-        // Hand the connection off to a dedicated waiter thread and return at once: the
-        // accept loop must stay free to service the peer writeckptcomplete/snapshotcomplete
-        // notifications that idle-ness depends on, otherwise the wait would deadlock.
-        std::scoped_lock lock(_mutex);
-        _spinDownThreads.emplace_back([this, s = std::move(stream)] mutable { SpinDownWaitLoop_(std::move(s)); });
     }
     // The response completes when the selected checkpoint is durable.
     // `iteration` is signed — negative values index back from the newest snapshot (-1 = latest).

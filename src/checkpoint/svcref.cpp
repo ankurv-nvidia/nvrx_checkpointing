@@ -8,6 +8,7 @@
 #include <boost/process/execute.hpp>
 
 #include <atomic>
+#include <thread>
 
 static void SvcPing(uint16_t index)
 {
@@ -58,6 +59,7 @@ static void WaitForRemotePeerPing(std::string_view const& peer)
     if (!TryConnectToCheckpointService(peer, 0)) { throw std::runtime_error("Failed to connect to remote peer"); }
 }
 
+static std::atomic<bool>     Activated{false};
 static std::atomic<uint64_t> InProcCounter{0};           // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 static std::atomic<uint64_t> LocalProcCounterCli{0};     // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 static std::atomic<uint64_t> RemoteProcCounterCli{0};    // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
@@ -65,16 +67,25 @@ static std::atomic<uint64_t> LocalProcCounterSrv{0};     // NOLINT(cppcoreguidel
 static std::atomic<uint64_t> RemoteProcCounterSrv{0};    // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
 SvcRef::InProc::InProc()
-{ InProcCounter++; }
+{
+    InProcCounter++;
+    Activated = true;
+}
 SvcRef::InProc::~InProc()
 { InProcCounter--; }
 
 SvcRef::LocalProcSrv::LocalProcSrv()
-{ LocalProcCounterSrv++; }
+{
+    LocalProcCounterSrv++;
+    Activated = true;
+}
 SvcRef::LocalProcSrv::~LocalProcSrv()
 { LocalProcCounterSrv--; }
 SvcRef::RemoteProcSrv::RemoteProcSrv()
-{ RemoteProcCounterSrv++; }
+{
+    RemoteProcCounterSrv++;
+    Activated = true;
+}
 SvcRef::RemoteProcSrv::~RemoteProcSrv()
 { RemoteProcCounterSrv--; }
 
@@ -167,4 +178,42 @@ SvcRef& SvcRef::Instance_()
     static SvcRef Instance;
     SUPPRESS_WARNINGS_END
     return Instance;
+}
+
+void SvcRef::WaitUntilIdle_()    // NOLINT
+{
+    while (true)
+    {
+        auto waitOver = [&]() {
+            if (InProcCounter != 0) { return false; }
+            if (LocalProcCounterSrv != 0)
+            {
+                // TODO_NOMERGE:  Verify if any pid is alive
+                return false;
+            }
+            if (RemoteProcCounterSrv != 0)
+            {
+                // TODO_NOMERGE:  Verify if any remote is responding to pings
+                return false;
+            }
+            return true;
+        };
+        if (waitOver())
+        {
+            if (!Activated)
+            {
+                auto const autoShutdownTimeout
+                    = std::chrono::seconds{checkpoint::config::GetConfigValue<checkpoint::config::ServerAutoShutdownTimeoutSeconds>()};
+                std::this_thread::sleep_for(autoShutdownTimeout);
+                if (!Activated) { break; }
+            }
+            else
+            {
+                break;
+            }
+        }
+        auto const referenceScanInterval
+            = std::chrono::seconds{checkpoint::config::GetConfigValue<checkpoint::config::ServerReferenceScanIntervalSeconds>()};
+        std::this_thread::sleep_for(referenceScanInterval);
+    }
 }

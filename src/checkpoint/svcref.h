@@ -62,6 +62,7 @@ struct SvcRef
     void     SvrReleaseLocalProcRef_(uint64_t pid, uint64_t token);
     uint64_t SvrAcquireRemoteProcRef_(std::string peer);
     void     SvrReleaseRemoteProcRef_(std::string_view const& peer, uint64_t token);
+    void     WaitUntilIdle_();
 
     public:
     static auto AcquireInProc() { return Instance_().AcquireInProc_(); }
@@ -72,6 +73,8 @@ struct SvcRef
     static void SvrReleaseLocalProcRef(uint64_t pid, uint64_t token) { Instance_().SvrReleaseLocalProcRef_(pid, token); }
     static auto SvrAcquireRemoteProcRef(std::string peer) { return Instance_().SvrAcquireRemoteProcRef_(std::move(peer)); }
     static auto SvrReleaseRemoteProcRef(std::string_view const& peer, uint64_t token) { Instance_().SvrReleaseRemoteProcRef_(peer, token); }
+
+    static void WaitUntilIdle() { Instance_().WaitUntilIdle_(); }
 
     private:
     static SvcRef& Instance_();
