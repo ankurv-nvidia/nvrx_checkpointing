@@ -98,12 +98,12 @@ try
             WaitForCkptFinalize(static_cast<uint32_t>(Ctx.globalRegistry->SessionId()), snapshot);
         }
     }
-    if (!Ctx.outofproc) { SpinDownAllInprocServers(); }
+    if (!Ctx.outofproc) { WaitForAllServersToSpinDown(); }
 
     return 0;
 } catch (std::exception const& e)
 {
-    if (!Ctx.outofproc) { SpinDownAllInprocServers(); }
+    if (!Ctx.outofproc) { WaitForAllServersToSpinDown(); }
     fmt::print(stderr, "Exception: {}\n", e.what());
     return 1;
 }
