@@ -71,7 +71,7 @@ struct Session
         std::vector<std::string>                  failures;    // complete && failure.empty() implies success
 
         // Dont spin down until we receive the coordinator's message signaling durability
-        std::shared_ptr<SvcRef::InProc> durableSvcRef;
+        std::shared_ptr<SvcRef::RemoteProcCli> durableSvcRef;
     };
 
     Server* const                         server;

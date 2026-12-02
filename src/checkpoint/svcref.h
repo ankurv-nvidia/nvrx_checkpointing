@@ -16,24 +16,26 @@ struct SvcRef
     {
         InProc();
         ~InProc();
-        CLASS_DEFAULT_COPY_AND_MOVE(InProc);
+        CLASS_DELETE_COPY_AND_MOVE(InProc);
     };
 
     struct LocalProcCli
     {
-        explicit LocalProcCli(uint16_t serverIndex);
+        explicit LocalProcCli(uint16_t serverIndexIn);
         ~LocalProcCli();
-        CLASS_DEFAULT_COPY_AND_MOVE(LocalProcCli);
+        CLASS_DELETE_COPY_AND_MOVE(LocalProcCli);
         uint64_t pid{};
         uint64_t token{};
+        uint16_t serverIndex{};
     };
     struct RemoteProcCli
     {
         RemoteProcCli(std::string remotePeer, std::string self);
         ~RemoteProcCli();
-        CLASS_DEFAULT_COPY_AND_MOVE(RemoteProcCli);
+        CLASS_DELETE_COPY_AND_MOVE(RemoteProcCli);
         uint64_t    token{};
         std::string peer;
+        std::string self;
     };
 
     private:
@@ -41,7 +43,7 @@ struct SvcRef
     {
         LocalProcSrv();
         ~LocalProcSrv();
-        CLASS_DEFAULT_COPY_AND_MOVE(LocalProcSrv);
+        CLASS_DELETE_COPY_AND_MOVE(LocalProcSrv);
         uint64_t pid{};
         uint64_t token{};
     };
@@ -50,7 +52,7 @@ struct SvcRef
     {
         RemoteProcSrv();
         ~RemoteProcSrv();
-        CLASS_DEFAULT_COPY_AND_MOVE(RemoteProcSrv);
+        CLASS_DELETE_COPY_AND_MOVE(RemoteProcSrv);
         uint64_t    token{};
         std::string peer;
     };

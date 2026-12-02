@@ -616,7 +616,10 @@ void Session::Handle(cipc::Message::ActivateSnapshot const& hdr, std::span<char 
         snapshotState->snapshotData     = ByteStorage(payloadSize);
         snapshotState->selfSvcRef       = SvcRef::AcquireInProc();
         if (!IsCoordinatorPeer()) { snapshotState->coordinatorSvcRef = std::move(coordinatorSvcRef); }
-        if (!IsCoordinatorPeer() && !snapshot->complete && !snapshot->durableSvcRef) { snapshot->durableSvcRef = SvcRef::AcquireInProc(); }
+        if (!IsCoordinatorPeer() && !snapshot->complete && !snapshot->durableSvcRef)
+        {
+            snapshot->durableSvcRef = snapshotState->coordinatorSvcRef;
+        }
         snapshot->snapshotStateForRank.emplace(hdr.globalRank, std::move(snapshotState));
     }
     if (beginDurableSpan && IsCoordinatorPeer())

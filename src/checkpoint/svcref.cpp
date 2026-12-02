@@ -87,7 +87,7 @@ SvcRef::RemoteProcSrv::RemoteProcSrv()
 SvcRef::RemoteProcSrv::~RemoteProcSrv()
 { RemoteProcCounterSrv--; }
 
-SvcRef::LocalProcCli::LocalProcCli(uint16_t serverIndex)
+SvcRef::LocalProcCli::LocalProcCli(uint16_t serverIndexIn) : serverIndex(serverIndexIn)
 {
     if (LocalProcCounterCli == 0) { SvcPing(serverIndex); }
     LocalProcCounterCli++;
