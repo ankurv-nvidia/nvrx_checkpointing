@@ -1401,7 +1401,6 @@ static void StartServer(uint16_t index)
 // Serves the daemon until its references drain, then destroys it, so its slot frees only once it is gone.
 void WaitForAllServersToSpinDown()
 {
-    // A process waiting for its daemons no longer holds them with its own references.
     while (true)
     {
         Server* server = nullptr;

@@ -82,9 +82,6 @@ struct SvcRef
     static auto SvrAcquireRemoteProcRef(std::string peer) { return Instance_().SvrAcquireRemoteProcRef_(std::move(peer)); }
     static auto SvrReleaseRemoteProcRef(std::string_view const& peer, uint64_t token) { Instance_().SvrReleaseRemoteProcRef_(peer, token); }
 
-    // Drops every reference a pid holds, such as an exiting host's own.
-    static void SvrReleaseLocalProcRefs(uint64_t pid);
-
     static void                   WaitUntilIdle() { Instance_().WaitUntilIdle_(); }
     [[nodiscard]] static uint64_t Pid() { return Instance_()._pid; }
     [[nodiscard]] static uint64_t CurrentPid();
