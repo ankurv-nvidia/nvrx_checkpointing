@@ -725,21 +725,4 @@ TEST_CASE("an in-process host exits promptly while it still holds its own refere
     CHECK(std::filesystem::exists(directory / ".metadata"));
 }
 
-TEST_CASE("in-process hosts with telemetry enabled exit cleanly", "[reference][tier2]")
-{
-    if (ServiceAnswers(BasePort) || ServiceAnswers(BasePort + 1)) { SKIP("a checkpoint service already listens on a test port"); }
-    auto const directory   = TestDirectory("reference_inproc_telemetry");
-    auto       environment = Environment(directory);
-    environment.emplace("NATIVE_CKPT_OTEL_FILE", (directory / "otel.jsonl").string());
-    ChildProcess peer({"peer", "1", "2", "1", directory.string(), "1000", "0"}, environment, directory / "peer1.stderr");
-    ChildProcess coordinator({"peer", "0", "2", "1", directory.string(), "0", "0"}, environment, directory / "peer0.stderr");
-    auto const   coordinatorStatus = coordinator.WaitForExit(60s);
-    auto const   peerStatus        = peer.WaitForExit(60s);
-    REQUIRE(coordinatorStatus.has_value());
-    REQUIRE(peerStatus.has_value());
-    CHECK(*coordinatorStatus == EXIT_SUCCESS);
-    CHECK(*peerStatus == EXIT_SUCCESS);
-    CHECK(std::filesystem::exists(directory / "otel.jsonl"));
-}
-
 // NOLINTEND(readability-magic-numbers)

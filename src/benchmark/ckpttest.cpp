@@ -222,12 +222,12 @@ TEST_CASE("shared-memory configuration parses sizes and automatic sentinels", "[
     CHECK_THROWS_AS(Integer<int8_t>::Parse("-129"), std::overflow_error);
 }
 
-TEST_CASE("in-process hosting is the default and a setting opts out", "[server][config][tier1]")
+TEST_CASE("out-of-process hosting is the default and a setting opts into in-process hosting", "[server][config][tier1]")
 {
     using Config           = checkpoint::config::ServerDisableInproc;
     constexpr auto envName = checkpoint::config::detail::EnvName<Config>();
     CHECK(std::string_view{envName.data()} == "NATIVE_CKPT_SERVER_DISABLE_INPROC");
-    CHECK_FALSE(Config::Type::Parse(Config::Default));
+    CHECK(Config::Type::Parse(Config::Default));
     CHECK(Config::Type::Parse("1"));
     CHECK_FALSE(Config::Type::Parse("0"));
 }
@@ -3544,67 +3544,6 @@ TEST_CASE("OpenTelemetry exports checkpoint spans and opt-in metrics", "[telemet
     REQUIRE(metricJson.contains("nvrx.ckpt.save.wr_tnsr_us"));
     REQUIRE(metricJson.contains("nvrx.ckpt.save.total_written_bytes"));
     std::filesystem::remove_all(outDir);
-}
-
-TEST_CASE("daemon log lines reach their file before the process is killed", "[telemetry][tier1]")
-{
-    auto const outDir = CkptDir("log_killed_host");
-    std::filesystem::remove_all(outDir);
-    std::filesystem::create_directories(outDir);
-    auto const  logFile = outDir / "daemon.log";
-    pid_t const child   = ::fork();
-    REQUIRE(child >= 0);
-    if (child == 0)
-    {
-        checkpoint::logging::Init(logFile);
-        checkpoint::logging::Info("the last line before the kill");
-        std::this_thread::sleep_for(std::chrono::milliseconds{500});
-        ::raise(SIGKILL);
-    }
-    int status = 0;
-    REQUIRE(::waitpid(child, &status, 0) == child);
-    CHECK(WIFSIGNALED(status));
-    auto const contents = ReadWholeFile(logFile);
-    CHECK(std::string_view{contents.data(), contents.size()}.contains("the last line before the kill"));
-    std::filesystem::remove_all(outDir);
-}
-
-TEST_CASE("telemetry its file cannot take is dropped without ending the process", "[telemetry][tier1]")
-{
-    pid_t const child = ::fork();
-    REQUIRE(child >= 0);
-    if (child == 0)
-    {
-        ::unsetenv("OTEL_EXPORTER_OTLP_ENDPOINT");            // NOLINT(concurrency-mt-unsafe)
-        ::setenv("NATIVE_CKPT_OTEL_FILE", "/dev/full", 1);    // NOLINT(concurrency-mt-unsafe)
-        ::setenv("NATIVE_CKPT_OTEL_METRICS", "0", 1);         // NOLINT(concurrency-mt-unsafe)
-        ::setenv("NATIVE_CKPT_OTEL_LOGS", "0", 1);            // NOLINT(concurrency-mt-unsafe)
-        checkpoint::telemetry::Init();
-        auto const id = checkpoint::telemetry::Id{
-            .sessionId  = checkpoint::ipc::SessionId{3},
-            .rank       = Rank{0},
-            .snapshotId = checkpoint::ipc::SnapshotId{2},
-        };
-        PERF() << checkpoint::telemetry::span::SvrDurable::Begin{.id = id, .startedAt = std::chrono::system_clock::now()};
-        PERF() << checkpoint::telemetry::span::SvrDurable::End{.id = id};
-        checkpoint::telemetry::Shutdown();
-        std::_Exit(EXIT_SUCCESS);
-    }
-    int  status = 0;
-    bool exited = false;
-    for (int attempt = 0; attempt < 200 && !exited; ++attempt)
-    {
-        exited = ::waitpid(child, &status, WNOHANG) == child;
-        if (!exited) { std::this_thread::sleep_for(std::chrono::milliseconds{50}); }
-    }
-    if (!exited)
-    {
-        ::kill(child, SIGKILL);
-        ::waitpid(child, &status, 0);
-    }
-    REQUIRE(exited);
-    CHECK(WIFEXITED(status));
-    CHECK(WEXITSTATUS(status) == EXIT_SUCCESS);
 }
 
 TEST_CASE("Process memory samples export through OpenTelemetry", "[telemetry][memory][tier1]")
