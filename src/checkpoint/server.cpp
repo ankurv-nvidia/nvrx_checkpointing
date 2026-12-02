@@ -580,6 +580,8 @@ void Server::NotifyWriteCkptComplete_(cipc::SessionId                           
                                       std::string                               failure,
                                       std::unordered_map<std::string, uint64_t> dynamicBlobSizes)
 {
+    // Releasing the coordinator reference is a request to the coordinator, so it happens after the locks are released.
+    std::shared_ptr<SvcRef::RemoteProcCli> durableSvcRef;
     FindOrWaitForSessionAndSnapshot_(fmt::format("NotifyWriteCkptComplete rank={}", fromRank),
                                      sessionId,
                                      snapshotId,
@@ -599,7 +601,7 @@ void Server::NotifyWriteCkptComplete_(cipc::SessionId                           
                                          if (!onCoordinator)
                                          {
                                              snapshot.complete = true;
-                                             snapshot.durableSvcRef.reset();
+                                             durableSvcRef     = std::move(snapshot.durableSvcRef);
                                          }
                                      });
 }
@@ -1399,6 +1401,7 @@ static void StartServer(uint16_t index)
 // Serves the daemon until its references drain, then destroys it, so its slot frees only once it is gone.
 void WaitForAllServersToSpinDown()
 {
+    // A process waiting for its daemons no longer holds them with its own references.
     while (true)
     {
         Server* server = nullptr;

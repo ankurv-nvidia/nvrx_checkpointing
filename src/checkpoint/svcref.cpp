@@ -220,15 +220,9 @@ SvcRef::RemoteProcCli::RemoteProcCli(std::string remotePeerIn, std::string_view 
     while (true)
     {
         auto const response = MsgPeer(remotePeer, "/api/peer/acquireref", self, ProbeTimeout);
-        if (response.status == http::status::not_found)
+        if (response.status == http::status::ok)
         {
-            INFO("Coordinator {} does not track service references", remotePeer);
-            break;
-        }
-        token = response.status == http::status::ok ? ParseToken(response.body) : 0;
-        if (token != 0)
-        {
-            INFO("Coordinator reference acquired on {}", remotePeer);
+            token = ParseToken(response.body);
             break;
         }
         if (std::chrono::steady_clock::now() >= deadline)
@@ -344,8 +338,7 @@ uint64_t SvcRef::CurrentPid()
 
 SvcRef& SvcRef::Instance_()
 {
-    // Its ok all local servers can share the same svcref
-    // They all spin down together
+    // Its ok all local servers can share the same svcref. They all spin down together
     static auto* Instance = new SvcRef();    // NOLINT(cppcoreguidelines-owning-memory)
     return *Instance;
 }

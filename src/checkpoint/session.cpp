@@ -1083,7 +1083,10 @@ try
         {
             auto             reference = SvcRef::CliAcquireRemoteProc(topo.peers[0], selfPeer);
             std::scoped_lock lock(mutex);
-            if (!sessionState.coordinatorSvcRef) { sessionState.coordinatorSvcRef = std::move(reference); }
+            if (!sessionState.coordinatorSvcRef && !sessionState.planningReady && sessionState.planningFailure.empty())
+            {
+                sessionState.coordinatorSvcRef = std::move(reference);
+            }
         }
         // Send to coordinator
         std::ostringstream body;
