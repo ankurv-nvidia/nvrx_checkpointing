@@ -1803,8 +1803,8 @@ static std::string GlobalRegistryBody(std::string_view failure, std::string_view
     return body.str();
 }
 
-// Answers one service reference request like a coordinator that does not track references, declining releases on the way.
-static void DeclineReferenceRequest(boost::asio::io_context& ioc, boost::asio::ip::tcp::acceptor& acceptor)
+// Grants one service reference request, taking back releases on the way.
+static void GrantReferenceRequest(boost::asio::io_context& ioc, boost::asio::ip::tcp::acceptor& acceptor)
 {
     using namespace std::chrono_literals;
     namespace http = boost::beast::http;
@@ -1831,7 +1831,8 @@ static void DeclineReferenceRequest(boost::asio::io_context& ioc, boost::asio::i
         {
             throw std::runtime_error(fmt::format("expected a service reference request, received {}", std::string_view{request.target()}));
         }
-        http::response<http::string_body> response{http::status::not_found, request.version()};
+        http::response<http::string_body> response{http::status::ok, request.version()};
+        response.body() = "1";
         response.prepare_payload();
         http::write(stream, response);
         if (!release) { return; }
@@ -1966,7 +1967,7 @@ TEST_CASE("duplicate registries preserve the first upload during forwarding", "[
         bool started = false;
         try
         {
-            DeclineReferenceRequest(ioc, acceptor);
+            GrantReferenceRequest(ioc, acceptor);
             boost::beast::tcp_stream  stream{ioc};
             boost::asio::steady_timer deadline{ioc, 30s};
             deadline.async_wait([&](boost::system::error_code ec) {
@@ -2170,11 +2171,12 @@ static std::future<void> ServePeerRequests(boost::asio::io_context&        ioc,
             if (request.target() == "/api/peer/acquireref" || request.target().starts_with("/api/peer/releaseref/"))
             {
                 if (gate.valid() && request.target() == "/api/peer/acquireref") { gate.wait(); }
-                // The mock peer answers like a daemon that does not track service references.
-                http::response<http::string_body> untracked{http::status::not_found, request.version()};
-                untracked.prepare_payload();
+                // The mock coordinator grants and takes back references without counting them.
+                http::response<http::string_body> granted{http::status::ok, request.version()};
+                granted.body() = "1";
+                granted.prepare_payload();
                 stream.expires_after(10s);
-                run([&](auto done) { http::async_write(stream, untracked, done); });
+                run([&](auto done) { http::async_write(stream, granted, done); });
                 continue;
             }
             auto const [body, finished] = requestHandler(request);
@@ -2401,11 +2403,11 @@ TEST_CASE("a coordinator failure survives later peer snapshot activation", "[ser
     CHECK(PostToTestServer("/api/peer/writeckptcomplete/0/0/40?fwd=2:4", WriteCompletionBody(failure)) == boost::beast::http::status::ok);
     CHECK(WaitForFinalizeFailure(server).contains(failure));
     REQUIRE(RequestTestQueue(Rank{2}, uint64_t{16}, int32_t{-1}) == boost::beast::http::status::ok);
-    auto queue    = checkpoint::ipc::MsgQueue::Open(checkpoint::ipc::Message::RequestChannelName(0, 0));
-    auto declined = std::async(std::launch::async, [&] { DeclineReferenceRequest(ioc, acceptor); });
+    auto queue   = checkpoint::ipc::MsgQueue::Open(checkpoint::ipc::Message::RequestChannelName(0, 0));
+    auto granted = std::async(std::launch::async, [&] { GrantReferenceRequest(ioc, acceptor); });
     ActivateTestSnapshot(queue, logDir / "iteration40", Rank{2});
-    REQUIRE(declined.wait_for(10s) == std::future_status::ready);
-    CHECK_NOTHROW(declined.get());
+    REQUIRE(granted.wait_for(10s) == std::future_status::ready);
+    CHECK_NOTHROW(granted.get());
     queue.Push({checkpoint::ipc::Message::FinalizeSnapshot{
                    .sessionId  = checkpoint::ipc::SessionId::Default,
                    .globalRank = Rank{2},

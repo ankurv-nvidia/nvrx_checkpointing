@@ -8,6 +8,7 @@ REPO_ROOT=$(realpath ${SCRIPT_DIR}/..)
 set -Eeoux pipefail
 
 export TORCHINDUCTOR_COMPILE_THREADS=1
+export TORCHINDUCTOR_WORKER_START=spawn
 if [[ $(basename $0) == "run_1.sh" ]]; then
 WORLD_SIZE=${WORLD_SIZE:-1}
 fi
@@ -106,7 +107,7 @@ OPTIONS=(
 	--moe-shared-expert-intermediate-size 2688
 
 	--attention-backend flash
-	--num-workers 1
+	--num-workers 0
 	--disable-gloo-process-groups
 	--ckpt-format torch_dist
 	--ckpt-fully-parallel-save

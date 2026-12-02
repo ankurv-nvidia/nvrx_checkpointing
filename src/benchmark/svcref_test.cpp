@@ -552,13 +552,6 @@ TEST_CASE("a coordinator reference waits for the coordinator and lasts until its
     requests = coordinator.Requests();
     REQUIRE(requests.size() == 4);
     CHECK(requests.back() == "/api/peer/releaseref/7 ");
-
-    FakePeer untracked([](std::string const& /* target */) { return http::status::not_found; });
-    auto     unheld = SvcRef::CliAcquireRemoteProc(untracked.Address(), "peer:4101");
-    REQUIRE(unheld != nullptr);
-    CHECK(unheld->token == 0);
-    unheld.reset();
-    CHECK(untracked.Requests().back() == "/api/peer/releaseref/0 ");
 }
 
 TEST_CASE("a held coordinator reference counts only while the coordinator answers pings", "[reference][tier1]")

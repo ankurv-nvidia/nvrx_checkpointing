@@ -171,7 +171,7 @@ export NVTE_FWD_LAYERNORM_SM_MARGIN=16
 export PYTHONHASHSEED=0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export TORCHINDUCTOR_COMPILE_THREADS=1
-export TORCHINDUCTOR_WORKER_START=fork
+export TORCHINDUCTOR_WORKER_START=spawn
 export TRITON_CACHE_DIR=/workspace/run/triton-cache
 export TRITON_CACHE_PATH=/workspace/run/triton-cache
 export TORCHINDUCTOR_CACHE_DIR=/workspace/run/torchinductor-cache
@@ -268,7 +268,7 @@ options=(
     --no-mmap-bin-files
     --no-create-attention-mask-in-dataloader
     --distributed-timeout-minutes 30
-    --num-workers 1
+    --num-workers 0
     --disable-gloo-process-groups
     --ckpt-format torch_dist
     --ckpt-assume-constant-structure

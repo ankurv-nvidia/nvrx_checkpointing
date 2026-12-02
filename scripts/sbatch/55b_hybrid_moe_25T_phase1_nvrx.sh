@@ -22,7 +22,7 @@ export UCX_ERROR_SIGNALS=
 
 export NVTE_FWD_LAYERNORM_SM_MARGIN=16
 export NVTE_BWD_LAYERNORM_SM_MARGIN=16
-export TORCHINDUCTOR_WORKER_START=fork
+export TORCHINDUCTOR_WORKER_START=spawn
 
 export QUANTIZATION_TYPE_DEBUG=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -187,7 +187,7 @@ OPTIONS=" \
 	--moe-shared-expert-intermediate-size 10240 \
 	\
 	--attention-backend flash \
-	--num-workers 1 \
+	--num-workers 0 \
 	--disable-gloo-process-groups \
 	--ckpt-format torch_dist \
 	--ckpt-fully-parallel-save \
