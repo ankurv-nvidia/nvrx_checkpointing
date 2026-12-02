@@ -296,7 +296,7 @@ struct ServerMaxActiveSnapshots
 struct ServerAutoShutdownTimeoutSeconds
 {
     static constexpr std::string_view Name    = "server.auto.shutdown.timeout.seconds";
-    static constexpr std::string_view Default = "900";
+    static constexpr std::string_view Default = "5";
     using Type                                = types::Integer<uint32_t>;
 };
 
