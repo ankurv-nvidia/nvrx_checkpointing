@@ -316,7 +316,7 @@ def test_registered_tensor_properties_match_dcp_sources(
                 ("singleton", singleton),
             ):
                 expected = TensorProperties.create_from_tensor(tensor)
-                if key == "scalar" and hasattr(expected, "strides"):
+                if key in ("experts.weight", "scalar") and hasattr(expected, "strides"):
                     expected.strides = None
                 assert metadata[key].properties == expected
             for key in ("experts.weight", "experts.irregular"):

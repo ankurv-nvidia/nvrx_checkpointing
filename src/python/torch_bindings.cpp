@@ -754,6 +754,8 @@ static TensorState ShardedTensorState(RankTopology const& topo, nb::str& name, n
                                        localDimVal));
             }
         }
+        // Regular prepended axes use implicit contiguous layout in checkpoint metadata.
+        if (prependAxisNumValue != 0) { shard.SetStrides({}); }
     }();
 
     for (auto const& val : globalShape) { ds4tensor.fulldim.push_back(nb::cast<uint64_t>(val)); }
