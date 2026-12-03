@@ -14,6 +14,7 @@
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
+#include <boost/process/v2/environment.hpp>
 
 #include <fmt/format.h>
 
@@ -176,9 +177,9 @@ class ChildProcess
         std::vector<std::string> argStorage{executable, std::string{SvcRefChildArg}};
         argStorage.insert(argStorage.end(), args.begin(), args.end());
         std::vector<std::string> envStorage;
-        for (char** entry = environ; *entry != nullptr; ++entry)
+        for (auto const entry : boost::process::v2::environment::current())
         {
-            std::string_view const variable{*entry};
+            std::string_view const variable{entry.c_str()};
             if (!environment.contains(std::string{variable.substr(0, variable.find('='))})) { envStorage.emplace_back(variable); }
         }
         for (auto const& [name, value] : environment) { envStorage.push_back(name + "=" + value); }
@@ -190,7 +191,8 @@ class ChildProcess
         envPointers.push_back(nullptr);
 
         std::array<int, 2> pipeFds{-1, -1};
-        if (::pipe2(pipeFds.data(), O_CLOEXEC) != 0) { throw std::runtime_error("pipe2 failed"); }
+        if (::pipe(pipeFds.data()) != 0) { throw std::runtime_error("pipe failed"); }
+        for (int const fd : pipeFds) { ::fcntl(fd, F_SETFD, FD_CLOEXEC); }    // NOLINT(cppcoreguidelines-pro-type-vararg)
         int const errorFd
             = ::open(errorLog.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);    // NOLINT(cppcoreguidelines-pro-type-vararg)
         _pid = ::fork();

@@ -425,7 +425,7 @@ void Session::RelayGlobalRegistryToPeers(std::string_view const& registry, size_
 
 Session::Session(Server* serverIn LFTBND, cipc::SessionId sessionIdIn, std::filesystem::path workDirIn, RankTopology topoIn) :
     server(serverIn), sessionId(sessionIdIn), topo(std::move(topoIn)), selfPeer(topo.peers[PeerIndex()]), workDir(std::move(workDirIn))
-{ sessionState.selfSvcRef = SvcRef::AcquireInProc(); }
+{}
 
 Session::Snapshot& Session::GetSnapshot_(cipc::SnapshotId snapshotId) LFTBND
 {
@@ -479,8 +479,7 @@ void Session::Handle(cipc::Message::LocalStateRegistry const& hdr, std::span<cha
         {
             registeredRegistry = std::move(localRegistry);
             registryAccepted   = true;
-            asyncTasks.emplace_back(
-                std::async(std::launch::async | std::launch::deferred, &Session::AsyncWorkReceiveLocalStateRegistry_, this, rank));
+            asyncTasks.emplace_back(std::async(std::launch::async, &Session::AsyncWorkReceiveLocalStateRegistry_, this, rank));
         }
     }
 
@@ -681,7 +680,7 @@ void Session::Handle(cipc::Message::FinalizeSnapshot const& hdr, std::span<char 
     }
     {
         std::scoped_lock lock(mutex);    // local registry uploads can arrive on concurrent HTTP handlers
-        asyncTasks.emplace_back(std::async(std::launch::async | std::launch::deferred, &Session::AsyncWorkFinalizeSnapshot_, this, hdr));
+        asyncTasks.emplace_back(std::async(std::launch::async, &Session::AsyncWorkFinalizeSnapshot_, this, hdr));
     }
 }
 
@@ -694,13 +693,8 @@ static void FailPlanning(Session& session, std::string failure)
     ERR("[{}] Snapshot planning failed: {}", session, session.sessionState.planningFailure);
     auto const message = session.sessionState.planningFailure;
     session.asyncTasks.emplace_back(std::async(
-        std::launch::async,
-        [&session,
-         message,
-         selfSvcRefIn        = std::move(session.sessionState.selfSvcRef),
-         coordinatorSvcRefIn = std::move(session.sessionState.coordinatorSvcRef)] mutable {
-            // The references end with the task, not with the future that keeps the task's captures.
-            auto const         selfSvcRef        = std::move(selfSvcRefIn);
+        std::launch::async, [&session, message, coordinatorSvcRefIn = std::move(session.sessionState.coordinatorSvcRef)] mutable {
+            // The reference ends with the task, not with the future that keeps the task's captures.
             auto const         coordinatorSvcRef = std::move(coordinatorSvcRefIn);
             std::ostringstream result;
             serdes::WriteBlobWithSize<uint32_t>(result, message);
@@ -728,7 +722,6 @@ try
         {
             std::scoped_lock lock(mutex);
             sessionState.planningFailure = std::move(failure);
-            sessionState.selfSvcRef.reset();
             sessionState.coordinatorSvcRef.reset();
         }
         return;
@@ -911,7 +904,6 @@ try
     sessionState.globalRegistry          = std::move(globalRegistry);
     sessionState.snapshotRegistryForRank = std::move(registries);
     sessionState.planningReady           = true;
-    sessionState.selfSvcRef.reset();
     sessionState.coordinatorSvcRef.reset();
 } catch (std::exception const& error) { FailPlanning(*this, error.what()); }
 
@@ -1012,8 +1004,8 @@ void Session::HandleLocalStateRegistry(Rank recvRank, std::shared_ptr<StateTree>
         }
         sessionState.planningStarted = true;
         auto globalRegistry          = sessionState.globalRegistry;
-        asyncTasks.emplace_back(std::async(std::launch::async, [this, globalRegistry, ref = sessionState.selfSvcRef] mutable {
-            auto const selfSvcRef = std::move(ref);
+        asyncTasks.emplace_back(std::async(std::launch::async, [this, globalRegistry] {
+            auto const selfSvcRef = SvcRef::AcquireInProc();
             try
             {
                 globalRegistry->FinalizeRegistry();
@@ -1065,6 +1057,7 @@ bool Session::ResolveSnapshotId(int64_t iteration, cipc::SnapshotId& out) const
 void Session::AsyncWorkReceiveLocalStateRegistry_(Rank const& rank)
 try
 {
+    auto const                 selfSvcRef = SvcRef::AcquireInProc();
     std::shared_ptr<StateTree> registry;
     {
         std::scoped_lock lock(mutex);

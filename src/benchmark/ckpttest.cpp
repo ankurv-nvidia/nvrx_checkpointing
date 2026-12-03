@@ -3434,7 +3434,7 @@ TEST_CASE("Service requests resume socket calls that a signal handler interrupts
 
     struct sigaction interrupting{};
     interrupting.sa_handler = +[](int) {};
-    ::sigemptyset(&interrupting.sa_mask);
+    sigemptyset(&interrupting.sa_mask);
     struct sigaction previous{};
     REQUIRE(::sigaction(SIGUSR2, &interrupting, &previous) == 0);
 

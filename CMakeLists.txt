@@ -250,8 +250,8 @@ if (PHOENIX_BUILD_PYTHON_BINDINGS)
         find_path(Python3_INCLUDE_DIR Python.h PATH_SUFFIXES python3.12 REQUIRED)
         set(Python_INCLUDE_DIR "${Python3_INCLUDE_DIR}")
     endif()
-    find_package(Python3 COMPONENTS Interpreter Development.Module Development.SABIModule REQUIRED)
     include(PythonEnv)
+    find_package(Python3 COMPONENTS Interpreter Development.Module Development.SABIModule REQUIRED)
     pip_install(nanobind)
     execute_process(
         COMMAND "${Python3_EXECUTABLE}" -m nanobind --cmake_dir
@@ -413,7 +413,7 @@ if (BUILD_TESTING)
 endif()
 
 if (PHOENIX_BUILD_WHEEL AND PHOENIX_BUILD_PYTHON_BINDINGS)
-    pip_install("cmake-pywhl>=0.0.5")
+    pip_install("git+https://github.com/ankurvdev/cmake-pywhl.git@a991fdbc4f0c5dafe192d6f100c0e74bcfc19e8a")
     execute_process(
         COMMAND "${Python3_EXECUTABLE}" -c "import cmake_pywhl.build,pathlib; print(pathlib.Path(cmake_pywhl.build.__file__).parent)"
         OUTPUT_VARIABLE PyWhl_DIR
@@ -428,6 +428,7 @@ if (PHOENIX_BUILD_WHEEL AND PHOENIX_BUILD_PYTHON_BINDINGS)
             checkpoint
         SCRIPTS
             __init__.py
+            # buildinline.py  # Not included in the wheel package. Applicable only when building from source
             ckpt_diag.py
             debug.py
             megatron@megatron

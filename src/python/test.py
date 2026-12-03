@@ -191,8 +191,8 @@ def workload(session_id: int, snapshot_id: int, rank: int, world_size: int) -> N
     state_dict["sharded_object"] = nvrx_checkpointing.megatron.mapping.ShardedObject(
         key="sharded_object",
         data={"a": 1, "b": 2},
-        global_offset=(0, 0),
-        global_shape=(2, 2),
+        global_offset=(rank % 2,),
+        global_shape=(min(world_size, 2),),
         # replica_id=0
     )
 
@@ -227,11 +227,11 @@ def run_world(session_id: int, snapshot_id: int, world_size: int) -> None:
             future.result()
     nvrx_checkpointing.checkpoint.wait_for_ckpt_finalize(session_id, snapshot_id)
 
-    run_world(1, 0, 1)
-    run_world(1, 1, 1)
-    run_world(2, 0, 4)
-    run_world(2, 1, 4)
 
+run_world(1, 0, 1)
+run_world(1, 1, 1)
+run_world(2, 0, 4)
+run_world(2, 1, 4)
 
 # root.register_torch_tensor("tensor", state_dict["tensor"])
 # root.register_sharded_torch_tensor(

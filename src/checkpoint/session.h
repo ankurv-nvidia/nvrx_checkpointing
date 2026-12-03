@@ -49,7 +49,6 @@ struct Session
         std::string                                                           planningFailure;
 
         // Acquired during initial planning
-        std::shared_ptr<SvcRef::InProc>        selfSvcRef;
         std::shared_ptr<SvcRef::RemoteProcCli> coordinatorSvcRef;
     };
 

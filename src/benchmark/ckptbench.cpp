@@ -81,7 +81,11 @@ try
 
     LoadStateRegistryFromPath(Ctx, stateRegistry);
 
-    auto tasks = StartClientThreads(Ctx);
+    struct ClientThreads    // NOLINT(cppcoreguidelines-special-member-functions)
+    {
+        std::vector<std::thread> tasks;
+        ~ClientThreads() { JoinClientThreads(Ctx, tasks); }
+    } clients{StartClientThreads(Ctx)};
 
     std::vector<char*> benchArgv;
     benchArgv.reserve(benchArgStrings.size());
@@ -91,7 +95,7 @@ try
     benchmark::RunSpecifiedBenchmarks();
     benchmark::Shutdown();
 
-    JoinClientThreads(Ctx, tasks);
+    JoinClientThreads(Ctx, clients.tasks);
     if (CheckpointsSaved)
     {
         for (uint32_t snapshot = 1; snapshot <= NumSnapshots; ++snapshot)
@@ -99,11 +103,13 @@ try
             WaitForCkptFinalize(static_cast<uint32_t>(Ctx.globalRegistry->SessionId()), snapshot);
         }
     }
+    Ctx.localRegistries.clear();
     if (!Ctx.outofproc) { WaitForAllServersToSpinDown(); }
 
     return 0;
 } catch (std::exception const& e)
 {
+    Ctx.localRegistries.clear();
     if (!Ctx.outofproc) { WaitForAllServersToSpinDown(); }
     fmt::print(stderr, "Exception: {}\n", e.what());
     return 1;
