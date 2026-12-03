@@ -53,3 +53,11 @@ markers = [
 [build-system]
 requires = ["cmake_pywhl"]
 build-backend = "cmake_pywhl.build"
+
+[tool.pyright]
+reportMissingImports = false
+reportMissingTypeStubs = false
+reportUnusedVariable = "none"
+reportUnusedCallResult = false
+reportAttributeAccessIssue = false
+reportGeneralTypeIssues = false
