@@ -392,12 +392,12 @@ The module itself can be instantiated in 2 ways.
 
 The primary mechanism to assist the self-managed lifecyle is via <mark>(TODO: better name)references</mark>. which come in 3 flavors
 
-1. Self-References / In-Proc references
-2. Local-Process Reference
-3. Remote Process Reference.
+1. in-proc references (self-references)
+2. local-proc references
+3. remote-proc references
 
 These references keep the daemon process alive and assist with the startup sequence.
-The daemon is auto-launched when the first-reference is acquired and gracefully spins down when the last-reference is released (after a configurable inactivity timeout)
+The daemon is auto-launched when the first-reference is acquired and gracefully spins down when the last-reference is released (a daemon that never gets a reference exits after a configurable startup grace)
 
 ### Startup Sequence
 
@@ -412,10 +412,74 @@ The daemon is auto-launched when the first-reference is acquired and gracefully 
 
 - The daemon keeps a list of all references.
 - As long as atleast one in-proc reference is alive it does nothing.
-- When all in-proc references are released it checks the local-proc references
-- Local-proc references
+- When all in-proc references are released it checks the pids of the local-proc references
+- When no local-proc reference counts either, it pings the daemons of the remote-proc references, and with none left it spins down.
 
-### Keep-Alive
+### Daemon lifetime and references
+
+A daemon runs exactly as long as a references keeps it alive. Each reference is a RAII wrapper scoped handle that releases itself.
+There are 3 types of references
+
+1. in-proc-ref : Acquired during async long running tasks by the daemon itself
+2. local-proc-ref : Typically acquired by the training-job to keep the daemon alive but can be acquired by other processes that would like the daemon to persist
+3. remote-proc-ref : Typically acquired by the daemon on the coordinator for when its expecting a responce from the coordinator so that the coordinator doesnt spin down
+
+The diagram below shows a typical lifetime reference acquisition/release during the lifetime of a training process
+
+```mermaid
+sequenceDiagram
+    participant rank as Training rank k
+    box rgba(80, 130, 230, 0.12) Daemon k
+        participant dsrv as server
+        participant dcli as client
+    end
+    box rgba(230, 140, 50, 0.12) Coordinator daemon 0
+        participant ccli as client
+        participant csrv as server
+    end
+    participant crank as Training rank 0
+    Note over rank,dsrv: local-proc
+    rank->>dsrv: /api/acquirelocalref/{pid}
+    activate dsrv
+    dsrv-->>rank: token
+    activate rank
+    Note over csrv,crank: local-proc
+    crank->>csrv: /api/acquirelocalref/{pid}
+    activate csrv
+    csrv-->>crank: token
+    activate crank
+    Note over dcli,csrv: remote-proc
+    dcli->>csrv: /api/peer/acquireref
+    activate csrv
+    csrv-->>dcli: token
+    activate dcli
+    Note over dsrv: in-proc
+    activate dsrv
+    dcli->>csrv: /api/peer/writeckptcomplete/{session}/{rank}/{snapshot}
+    deactivate dsrv
+    ccli->>dsrv: /api/peer/writeckptcomplete/{session}/0/{snapshot}
+    dcli->>csrv: /api/peer/releaseref/{token}
+    deactivate dcli
+    deactivate csrv
+    loop wind-down
+        dsrv--)rank: pid check
+        csrv--)crank: pid check
+    end
+    deactivate rank
+    destroy rank
+    rank->>dsrv: /api/releaselocalref/{pid}/{token}
+    deactivate dsrv
+    deactivate crank
+    destroy crank
+    crank->>csrv: /api/releaselocalref/{pid}/{token}
+    deactivate csrv
+```
+
+To avoid hangs due to crashes the local-proc-ref and remote-proc-ref have a mechanism ensure the validity of the reference which typically kicks in when all the in-procs refs are released.
+Validity checks stop as soon as it find the first valid reference that will keep the daemon alive
+
+- local-proc-refs (client-PID) validity checks are performed (at a configurable interval) after all in-proc references are released and checks if the associated process (pid) is still alive.
+- remote-proc-refs (client-ping) validity checks are performed after all local-proc references are released (or rendered inactive) and checks if the associated client is responding to pings.
 
 ## In-proc mode (No ft-launcher integration needed)
 
