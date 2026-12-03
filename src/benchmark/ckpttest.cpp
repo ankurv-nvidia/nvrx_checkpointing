@@ -3668,7 +3668,7 @@ TEST_CASE("daemon log lines reach their file before the process is killed", "[te
     REQUIRE(child >= 0);
     if (child == 0)
     {
-        checkpoint::logging::Init();
+        checkpoint::logging::Init(logFile);
         checkpoint::logging::Info("the last line before the kill");
         std::this_thread::sleep_for(std::chrono::milliseconds{500});
         ::raise(SIGKILL);
