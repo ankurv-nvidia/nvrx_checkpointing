@@ -342,12 +342,12 @@ macro(EnableStrictCompilation_Linker_GNU)
 endmacro()
 
 macro(EnableStrictCompilation_Linker_AppleClang)
-    #string(APPEND linker_flags "-Wl,-dead_strip,-dead_strip_dylibs") # Remove unused code sections
-    string(APPEND shlib_linker_flags " -Wl,--no-undefined") # No undefined symbols in shared libraries. aka -Wl,-z,defs
-    string(APPEND shlib_linker_flags " -Wl,-no-allow-shlib-undefined") # No undefined symbols in shared libraries
-    string(APPEND shlib_linker_flags " -Wl,--as-needed")
-    # string(APPEND shlib_linker_flags "-Wl,--unresolved-symbols=ignore-in-shared-libs") # Ignore undefined symbols in shared libs when linking executables
-    # string(APPEND shlib_linker_flags " -Wl,--copy-dt-needed-entries") # Copy transitive dependencies of shared libraries. We dont want this
+    string(APPEND linker_flags "-Wl,-dead_strip,-dead_strip_dylibs") # Remove unused code sections
+    #string(APPEND shlib_linker_flags " -Wl,--no-undefined") # No undefined symbols in shared libraries. aka -Wl,-z,defs
+    #string(APPEND shlib_linker_flags " -Wl,-no-allow-shlib-undefined") # No undefined symbols in shared libraries
+    #string(APPEND shlib_linker_flags " -Wl,--as-needed")
+    #string(APPEND shlib_linker_flags "-Wl,--unresolved-symbols=ignore-in-shared-libs") # Ignore undefined symbols in shared libs when linking executables
+    #string(APPEND shlib_linker_flags " -Wl,--copy-dt-needed-entries") # Copy transitive dependencies of shared libraries. We dont want this
     string(APPEND CMAKE_SHARED_LINKER_FLAGS " ${linker_flags} ${shlib_linker_flags}")
     string(APPEND CMAKE_MODULE_LINKER_FLAGS " ${linker_flags} ${shlib_linker_flags}")
     string(APPEND CMAKE_EXE_LINKER_FLAGS " ${linker_flags}")
