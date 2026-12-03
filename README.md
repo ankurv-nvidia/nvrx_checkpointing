@@ -54,6 +54,27 @@ torchrun <torchrun-options> --module nvrx_checkpointing.megatron.integration "${
 Each rank must invoke the integration module; calling `install()` in a
 separate setup process will not work because the patches are process-local.
 
+Checkpoint daemons run as separate processes by default. Set
+`NATIVE_CKPT_SERVER_DISABLE_INPROC=0` to host each node's daemon inside the
+first training process that starts it. The owning process waits for daemon
+work and remote references to finish before exiting. Daemon logs go directly
+to `NATIVE_CKPT_SERVER_LOG`.
+
+Each rank registers one checkpoint root and keeps it through training. An
+independent training run uses a fresh process; replacing the root or restarting
+its daemon within the same process is unsupported.
+
+Training jobs must fully wind down their daemons before another job reuses the
+service ports.
+
+Forking after native checkpointing initializes is unsupported. Create worker
+processes beforehand or use the `spawn` multiprocessing start method so each
+child starts with its own checkpoint state. This restriction also applies to
+DataLoader and compiler workers.
+
+The bundled Megatron launchers disable DataLoader process workers with
+`--num-workers 0`. Compiler workers use `TORCHINDUCTOR_WORKER_START=spawn`.
+
 ### Enabling OpenTelemetry
 
 Native checkpoint telemetry is disabled by default. The checkpoint daemon
@@ -98,9 +119,6 @@ export MEGATRON_OTEL_METRICS_ENABLED=1
 export MEGATRON_OTEL_EXPORT_STRATEGY=all_ranks
 export MEGATRON_OTEL_SPAN_GROUPS=default,load_checkpoint
 ```
-
-See [OpenTelemetry performance telemetry](docs/OpenTelemetry.md) for the
-collection topologies and attributes.
 
 ### Adapting an existing Megatron workload launcher
 

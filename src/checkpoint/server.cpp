@@ -261,7 +261,7 @@ void Server::InitializeShm_(RankTopology const& topo, Rank rank, uint64_t snapsh
                 std::fill(region.begin() + static_cast<std::ptrdiff_t>(msgQueue.HeaderSize()), region.end(), char{});
             }
             INFO("[{}] Checkpoint server started QueueSize={} Waiting for messages...", *this, queueSize);
-            std::fflush(stderr);
+            std::fflush(checkpoint::logging::Output());
             _msgQueue[queueIndex] = &msgQueue;
             queueReady.count_down();
             [&]() noexcept {
@@ -382,7 +382,7 @@ void Server::Stop()
                     }
                 }
             }
-            std::fflush(stderr);
+            std::fflush(checkpoint::logging::Output());
         }
         for (auto const& msgQueue : _msgQueue)
         {

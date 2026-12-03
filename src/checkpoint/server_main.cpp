@@ -35,7 +35,8 @@ static std::string GetLogPath()
 static void RedirectStdio(std::string const& stdoutPath, std::string const& /* stderrPath */)
 {
     // TODO : handle stderrPath separately if needed
-    auto                    logPath     = stdoutPath.empty() ? GetLogPath() : stdoutPath;
+    if (!stdoutPath.empty()) { ::setenv("NATIVE_CKPT_SERVER_LOG", stdoutPath.c_str(), 1); }    // NOLINT(concurrency-mt-unsafe)
+    auto                    logPath     = GetLogPath();
     static constexpr mode_t LogFileMode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
     int                     logFd
         = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, LogFileMode);    // NOLINT(cppcoreguidelines-pro-type-vararg)

@@ -4,6 +4,7 @@
 #include <fmt/format.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <iterator>
 #include <string_view>
 #include <utility>
@@ -23,7 +24,9 @@ enum class Level : uint8_t
 
 void Init();
 
-void Flush();
+[[nodiscard]] std::FILE* Output();
+
+bool Flush();
 
 void Shutdown();
 

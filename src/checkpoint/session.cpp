@@ -228,11 +228,13 @@ void Session::AsyncWorkFinalizeSnapshot_(cipc::Message::FinalizeSnapshot const& 
             }
             // Rank 0 joins last, so the set is now world-size: every shard and the metadata
             // are on disk and the checkpoint is loadable.
-            INFO("[{}][PERF] Snapshot={} Durable ranks={} | Time(us): activate_to_durable_us={}\n",
-                 *this,
-                 hdr.snapshotId,
-                 static_cast<size_t>(topo.worldSize),
-                 durableUs.count());
+            // This raw marker has a strict schema consumed by CI.
+            fmt::print(checkpoint::logging::Output(),
+                       "[native_ckpt:svr][{}][PERF] Snapshot={} Durable ranks={} | Time(us): activate_to_durable_us={}\n",
+                       *this,
+                       hdr.snapshotId,
+                       static_cast<size_t>(topo.worldSize),
+                       durableUs.count());
             PERF() << tel::span::SvrDurable::End{.id = {.sessionId = sessionId, .rank = Rank{0}, .snapshotId = hdr.snapshotId}};
             BroadcastWriteCkptCompleteToPeers_(snapshot);
             {
@@ -680,7 +682,21 @@ void Session::Handle(cipc::Message::FinalizeSnapshot const& hdr, std::span<char 
     }
     {
         std::scoped_lock lock(mutex);    // local registry uploads can arrive on concurrent HTTP handlers
-        asyncTasks.emplace_back(std::async(std::launch::async, &Session::AsyncWorkFinalizeSnapshot_, this, hdr));
+        auto&            snapshot = GetSnapshot_(lock, hdr.snapshotId);
+        asyncTasks.emplace_back();
+        try
+        {
+            asyncTasks.back() = std::async(std::launch::async, &Session::AsyncWorkFinalizeSnapshot_, this, hdr);
+        } catch (...)
+        {
+            auto& snapshotState = *snapshot.snapshotStateForRank.at(hdr.globalRank);
+            snapshotState.selfSvcRef.reset();
+            snapshotState.coordinatorSvcRef.reset();
+            snapshot.durableSvcRef.reset();
+            snapshot.finalizedRanks.erase(hdr.globalRank);
+            asyncTasks.pop_back();
+            throw;
+        }
     }
 }
 

@@ -52,12 +52,10 @@ void LoadStateRegistryFromPath(CheckpointTestContext& ctx, std::filesystem::path
 // `ctx.completedRanks` and notifies once all ranks have finished. Exits when `ctx.stopRequested`.
 void RunCheckpointClient(CheckpointTestContext& ctx, StateTree& tree);
 
-// Drives a save: SaveCheckpoint -> WaitForCheckpointSave. No validation — used by
-// the benchmark timing path so the round-trip walk doesn't dominate the measurement.
+// Submits every snapshot without waiting for durability or validating its contents.
 void SaveCheckpointOnly(StateTree& tree, std::filesystem::path const& ckptDir);
 
-// SaveCheckpointOnly + a QueryServerSessions-driven ValidateRoundTrip for this rank's
-// session. Used by the Catch2 test. Throws std::runtime_error on round-trip mismatch.
+// Waits for snapshot durability before validating this rank's saved contents.
 void SaveCheckpointAndValidate(StateTree& tree, std::filesystem::path const& ckptDir);
 
 // Spins up one driver thread per rank in `ctx.localRegistries`, each running

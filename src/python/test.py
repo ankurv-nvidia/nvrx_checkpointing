@@ -228,10 +228,12 @@ def run_world(session_id: int, snapshot_id: int, world_size: int) -> None:
     nvrx_checkpointing.checkpoint.wait_for_ckpt_finalize(session_id, snapshot_id)
 
 
-run_world(1, 0, 1)
-run_world(1, 1, 1)
-run_world(2, 0, 4)
-run_world(2, 1, 4)
+world_size = int(sys.argv[1]) if len(sys.argv) > 1 else 4
+try:
+    run_world(1, 0, world_size)
+    run_world(1, 1, world_size)
+finally:
+    roots.clear()
 
 # root.register_torch_tensor("tensor", state_dict["tensor"])
 # root.register_sharded_torch_tensor(
