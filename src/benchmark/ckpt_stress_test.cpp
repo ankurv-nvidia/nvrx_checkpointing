@@ -10,7 +10,7 @@
 // backlog fills, new connects stall, reset, or are refused — the "connection refused
 // on node:0" reported at 256+ GPUs.
 //
-// This driver stands up the real web service in-process (RunInprocServer) and then
+// This driver stands up the real web service in-process  and then
 // emulates up to `--max-nodes` peer nodes hammering it with the exact connect-per-
 // message pattern, ramping concurrency and reporting, per level: connections
 // attempted / succeeded / refused / reset / timed-out / addr-unavailable, connect+RTT
@@ -478,7 +478,7 @@ try
     {
         CleanStaleShm();
         fmt::print("Starting in-process checkpoint web service on port {}...\n", cfg.port);
-        RunInprocServer(1);
+        RunServer(0);
     }
 
     // Client io_context + worker pool.
@@ -644,7 +644,7 @@ try
         // if it does not finish promptly, drop the stale shm and force-exit.
         std::atomic<bool> stopped{false};
         std::thread       stopper([&] {
-            StopInprocServer();
+            WaitForAllServersToSpinDown();
             stopped.store(true);
         });
         for (int i = 0; i < 50 && !stopped.load(); ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }

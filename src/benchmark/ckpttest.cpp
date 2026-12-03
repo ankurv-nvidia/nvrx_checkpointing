@@ -15,6 +15,8 @@
 #include "shm_ring_buffer.h"
 #include "state.h"
 #include "stateserdes.h"
+#include "svcref.h"
+#include "svcref_test.h"
 #include "telemetry.h"
 #include "tensor.h"
 
@@ -104,14 +106,13 @@ class TestServerProcess
     void Start(std::filesystem::path const& stderrLog = {})
     {
         // The wheel smoke job runs pytest first, which can leave the shared test daemon running.
-        if (TryConnectToCheckpointService())
+        if (TryConnectToCheckpointService(LocalSvrPeer, 0))
         {
-            SvcStop();
-            static constexpr size_t MaxStopAttempts = 50;
+            static constexpr size_t MaxStopAttempts = 150;
             using namespace std::chrono_literals;
             for (size_t attempt = 0; attempt < MaxStopAttempts; ++attempt)
             {
-                if (!TryConnectToCheckpointService()) { break; }
+                if (!TryConnectToCheckpointService(LocalSvrPeer, 0)) { break; }
                 if (attempt + 1 == MaxStopAttempts) { throw std::runtime_error("existing checkpoint test server did not stop"); }
                 std::this_thread::sleep_for(100ms);
             }
@@ -144,7 +145,12 @@ class TestServerProcess
         using namespace std::chrono_literals;
         for (size_t attempt = 0; attempt < MaxAttempts; ++attempt)
         {
-            if (TryConnectToCheckpointService()) { return; }
+            if (TryConnectToCheckpointService(LocalSvrPeer, 0))
+            {
+                // The test holds the daemon past its startup grace until it stops it.
+                _reference = SvcRef::CliAcquireLocalProc(0);
+                return;
+            }
             std::this_thread::sleep_for(100ms);
         }
         Stop();
@@ -153,7 +159,7 @@ class TestServerProcess
 
     bool Stop()
     {
-        SvcStop();
+        _reference.reset();
         return WaitForExit();
     }
 
@@ -185,7 +191,8 @@ class TestServerProcess
     }
 
     private:
-    pid_t _pid = -1;
+    pid_t                                 _pid = -1;
+    std::shared_ptr<SvcRef::LocalProcCli> _reference;
 };
 }    // namespace
 
@@ -216,13 +223,14 @@ TEST_CASE("shared-memory configuration parses sizes and automatic sentinels", "[
     CHECK_THROWS_AS(Integer<int8_t>::Parse("-129"), std::overflow_error);
 }
 
-TEST_CASE("server auto-shutdown configuration accepts a disabled sentinel", "[server][config][tier1]")
+TEST_CASE("out-of-process hosting is the default and a setting opts into in-process hosting", "[server][config][tier1]")
 {
-    using Config           = checkpoint::config::ServerAutoShutdownTimeoutSeconds;
+    using Config           = checkpoint::config::ServerDisableInproc;
     constexpr auto envName = checkpoint::config::detail::EnvName<Config>();
-    CHECK(std::string_view{envName.data()} == "NATIVE_CKPT_SERVER_AUTO_SHUTDOWN_TIMEOUT_SECONDS");
-    CHECK(Config::Default == "900");
-    CHECK(Config::Type::Parse("0") == 0);
+    CHECK(std::string_view{envName.data()} == "NATIVE_CKPT_SERVER_DISABLE_INPROC");
+    CHECK(Config::Type::Parse(Config::Default));
+    CHECK(Config::Type::Parse("1"));
+    CHECK_FALSE(Config::Type::Parse("0"));
 }
 
 TEST_CASE("shared-memory ring geometry supports runtime slot counts", "[shmem][config][tier1]")
@@ -1398,14 +1406,13 @@ FinalizeResultForResponse(boost::beast::http::status status, std::string const& 
 TEST_CASE("finalize uses the completed HTTP status and error body", "[server][finalize][tier1]")
 {
     namespace http = boost::beast::http;
-    if (TryConnectToCheckpointService())
+    if (TryConnectToCheckpointService(LocalSvrPeer, 0))
     {
-        SvcStop();
-        for (size_t attempt = 0; attempt < 50 && TryConnectToCheckpointService(); ++attempt)
+        for (size_t attempt = 0; attempt < 150 && TryConnectToCheckpointService(LocalSvrPeer, 0); ++attempt)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds{100});
         }
-        REQUIRE_FALSE(TryConnectToCheckpointService());
+        REQUIRE_FALSE(TryConnectToCheckpointService(LocalSvrPeer, 0));
     }
     CHECK(FinalizeResultForResponse(http::status::ok).empty());
     CHECK(FinalizeResultForResponse(http::status::ok, "checkpoint is durable").empty());
@@ -1528,12 +1535,8 @@ TEST_CASE("a shard write failure reaches the finalize caller", "[server][finaliz
     CHECK(failure.contains("__0_0.distcp"));
     CHECK_FALSE(std::filesystem::exists(badDir / ".metadata"));
     CHECK(std::filesystem::exists(goodDir / ".metadata"));
-    auto       spinDown   = std::async(std::launch::async, &SvcSpinDown);
-    auto const stopStatus = spinDown.wait_for(std::chrono::seconds{10});
-    if (stopStatus != std::future_status::ready) { CHECK(server.Stop()); }
-    REQUIRE(stopStatus == std::future_status::ready);
-    CHECK_NOTHROW(spinDown.get());
-    CHECK(server.WaitForExit());
+    tree.svcref.reset();
+    CHECK(server.Stop());
     std::filesystem::remove_all(logDir);
 }
 
@@ -1623,7 +1626,7 @@ TEST_CASE("snapshot descriptors larger than a shared-memory slot save successful
         auto&      scalar                     = std::get<StateNode::Scalar>(selected->GetNode(selected->FindNodeByFQN(name)).data);
         static_cast<Primitives64Bit&>(scalar) = static_cast<Primitives64Bit const&>(values[index]);
     }
-    auto& payload       = std::get<StateNode::DynamicSizeBlob>(selected->GetNode(selected->FindNodeByFQN("payload")).data);
+    auto& payload = std::get<StateNode::DynamicSizeBlob>(selected->GetNode(selected->FindNodeByFQN("payload")).data);
     CHECK(payload.handle == reinterpret_cast<uint64_t>(bytes.data()));
     CHECK(payload.storageSize == bytes.size());
     payload.handle      = reinterpret_cast<uint64_t>(bytes.data());
@@ -1651,6 +1654,7 @@ TEST_CASE("snapshot descriptors larger than a shared-memory slot save successful
     auto const saved = ReadWholeFile(checkpointDir / "__0_0.distcp");
     CHECK(std::string(saved.begin(), saved.end()) == fixedBytes + bytes);
     CHECK(std::filesystem::exists(checkpointDir / ".metadata"));
+    tree.svcref.reset();
     CHECK(server.Stop());
     std::filesystem::remove_all(logDir);
 }
@@ -1662,7 +1666,7 @@ TEST_CASE("selected snapshot registries capture inline scalars during saves", "[
     std::filesystem::remove_all(logDir);
     try
     {
-        RunInprocServer(1);
+        EnsureInprocServer(0);
         StateTree         tree(checkpoint::ipc::SessionId{TestSessionId}, SingleRankTopo());
         StateNode::Scalar counter(int64_t{37});
         tree.AddChild(StateNode::Handle::Root, "counter").data = counter;
@@ -1676,7 +1680,6 @@ TEST_CASE("selected snapshot registries capture inline scalars during saves", "[
         {
             static_cast<Primitives64Bit&>(captured) = Primitives64Bit(int64_t{iteration});
             SaveCheckpoint(*selected, checkpoint::ipc::SnapshotId{iteration}, logDir / std::to_string(iteration));
-            WaitForInprocServerWrites();
             struct Expected
             {
                 checkpoint::ipc::SnapshotId snapshot;
@@ -1723,10 +1726,10 @@ TEST_CASE("selected snapshot registries capture inline scalars during saves", "[
         }
     } catch (...)
     {
-        StopInprocServer();
+        WaitForAllServersToSpinDown();
         throw;
     }
-    StopInprocServer();
+    WaitForAllServersToSpinDown();
     std::filesystem::remove_all(logDir);
 }
 
@@ -1904,6 +1907,70 @@ static std::string SerializedSliceFragment(uint32_t rank, RankTopology topology)
 static std::string SerializedSliceFragment(uint32_t rank, uint32_t worldSize)
 { return SerializedSliceFragment(rank, SingleRankTopo(rank, worldSize)); }
 
+static std::string GlobalRegistryBody(std::string_view failure, std::string_view registry = {})
+{
+    std::ostringstream body;
+    serdes::WriteBlobWithSize<uint32_t>(body, failure);
+    body << registry;
+    return body.str();
+}
+
+// Grants one service reference request, taking back releases on the way.
+static void GrantReferenceRequest(boost::asio::io_context& ioc, boost::asio::ip::tcp::acceptor& acceptor)
+{
+    using namespace std::chrono_literals;
+    namespace http = boost::beast::http;
+    while (true)
+    {
+        boost::beast::tcp_stream  stream{ioc};
+        boost::system::error_code error;
+        boost::asio::steady_timer deadline{ioc, 30s};
+        deadline.async_wait([&](boost::system::error_code ec) {
+            if (!ec) { acceptor.cancel(); }
+        });
+        acceptor.async_accept(stream.socket(), [&](boost::system::error_code ec) {
+            deadline.cancel();
+            error = ec;
+        });
+        ioc.run();
+        ioc.restart();
+        if (error) { throw boost::system::system_error(error); }
+        boost::beast::flat_buffer        buffer;
+        http::request<http::string_body> request;
+        http::read(stream, buffer, request);
+        bool const release = request.target().starts_with("/api/peer/releaseref/");
+        if (!release && request.target() != "/api/peer/acquireref")
+        {
+            throw std::runtime_error(fmt::format("expected a service reference request, received {}", std::string_view{request.target()}));
+        }
+        http::response<http::string_body> response{http::status::ok, request.version()};
+        response.body() = "1";
+        response.prepare_payload();
+        http::write(stream, response);
+        if (!release) { return; }
+    }
+}
+
+// Checks that a peer sent a mock coordinator nothing but reference releases and pings since it last answered.
+static void CheckOnlyReferenceTrafficPending(boost::asio::io_context& ioc, boost::asio::ip::tcp::acceptor& acceptor)
+{
+    namespace http = boost::beast::http;
+    acceptor.non_blocking(true);
+    while (true)
+    {
+        boost::asio::ip::tcp::socket pending{ioc};
+        boost::system::error_code    error;
+        acceptor.accept(pending, error);
+        if (error == boost::asio::error::would_block || error == boost::asio::error::try_again) { return; }
+        REQUIRE_FALSE(error);
+        boost::beast::flat_buffer        buffer;
+        http::request<http::string_body> request;
+        http::read(pending, buffer, request, error);
+        INFO("pending request " << std::string{request.target()});
+        CHECK((request.target().starts_with("/api/peer/releaseref/") || request.target() == "/api/ping"));
+    }
+}
+
 TEST_CASE("duplicate registries preserve the first upload during forwarding", "[server][registry][tier2]")
 {
     using namespace std::chrono_literals;
@@ -2012,6 +2079,7 @@ TEST_CASE("duplicate registries preserve the first upload during forwarding", "[
         bool started = false;
         try
         {
+            GrantReferenceRequest(ioc, acceptor);
             boost::beast::tcp_stream  stream{ioc};
             boost::asio::steady_timer deadline{ioc, 30s};
             deadline.async_wait([&](boost::system::error_code ec) {
@@ -2058,12 +2126,10 @@ TEST_CASE("duplicate registries preserve the first upload during forwarding", "[
     gate.Open();
     auto const body = received.get();
     CHECK(std::ranges::equal(body, original.second));
+    // Ending planning releases the session's own reference.
+    CHECK(PostToTestServer("/api/peer/globalregistry/0", GlobalRegistryBody("the test ends planning")) == http::status::ok);
     CHECK(server.Stop());
-    acceptor.non_blocking(true);
-    Tcp::socket               unexpected{ioc};
-    boost::system::error_code error;
-    acceptor.accept(unexpected, error);
-    CHECK((error == boost::asio::error::would_block || error == boost::asio::error::try_again));
+    CheckOnlyReferenceTrafficPending(ioc, acceptor);
     auto const dump = ReadWholeFile(logDir / "registry.1.bin");
     CHECK(std::ranges::equal(dump, original.first));
     CheckDuplicateRegistryWarning(logDir / "server.log", 1);
@@ -2086,14 +2152,6 @@ static void ActivateAndUploadRegistries(RankTopology const& topo, std::vector<st
         }));
     }
     for (auto& upload : uploads) { CHECK(upload.get() == boost::beast::http::status::ok); }
-}
-
-static std::string GlobalRegistryBody(std::string_view failure, std::string_view registry = {})
-{
-    std::ostringstream body;
-    serdes::WriteBlobWithSize<uint32_t>(body, failure);
-    body << registry;
-    return body.str();
 }
 
 static std::string PublishTestGlobalRegistry(RankTopology const& topology, size_t endPeerIndex = 0)
@@ -2190,9 +2248,12 @@ static std::string WriteCompletionBody(std::string_view failure, std::map<std::s
 }
 
 template <typename THandler>
-static std::future<void> ServePeerRequests(boost::asio::io_context& ioc, boost::asio::ip::tcp::acceptor& acceptor, THandler handler)
+static std::future<void> ServePeerRequests(boost::asio::io_context&        ioc,
+                                           boost::asio::ip::tcp::acceptor& acceptor,
+                                           THandler                        handler,
+                                           std::shared_future<void>        acquireGate = {})
 {
-    return std::async(std::launch::async, [&, requestHandler = std::move(handler)] {
+    return std::async(std::launch::async, [&, requestHandler = std::move(handler), gate = std::move(acquireGate)] {
         using namespace std::chrono_literals;
         namespace http = boost::beast::http;
         auto run       = [&](auto start) {
@@ -2202,7 +2263,7 @@ static std::future<void> ServePeerRequests(boost::asio::io_context& ioc, boost::
             ioc.restart();
             if (error) { throw boost::system::system_error(error); }
         };
-        for (size_t attempt = 0; attempt < 8; ++attempt)
+        for (size_t attempt = 0; attempt < 16; ++attempt)
         {
             boost::beast::tcp_stream  stream{ioc};
             boost::asio::steady_timer deadline{ioc, 10s};
@@ -2219,6 +2280,17 @@ static std::future<void> ServePeerRequests(boost::asio::io_context& ioc, boost::
             http::request<http::string_body> request;
             stream.expires_after(10s);
             run([&](auto done) { http::async_read(stream, buffer, request, done); });
+            if (request.target() == "/api/peer/acquireref" || request.target().starts_with("/api/peer/releaseref/"))
+            {
+                if (gate.valid() && request.target() == "/api/peer/acquireref") { gate.wait(); }
+                // The mock coordinator grants and takes back references without counting them.
+                http::response<http::string_body> granted{http::status::ok, request.version()};
+                granted.body() = "1";
+                granted.prepare_payload();
+                stream.expires_after(10s);
+                run([&](auto done) { http::async_write(stream, granted, done); });
+                continue;
+            }
             auto const [body, finished] = requestHandler(request);
             http::response<http::string_body> response{http::status::ok, request.version()};
             response.set(http::field::content_type, "text/plain");
@@ -2298,11 +2370,36 @@ TEST_CASE("incomplete tensor data reaches the finalize caller", "[server][finali
     CHECK(failureBody.contains("Incomplete snapshot data"));
     CHECK_FALSE(std::filesystem::exists(logDir / "iteration40" / ".metadata"));
     CHECK(server.Stop());
-    acceptor.non_blocking(true);
-    Tcp::socket               unexpected{ioc};
-    boost::system::error_code error;
-    acceptor.accept(unexpected, error);
-    CHECK((error == boost::asio::error::would_block || error == boost::asio::error::try_again));
+    CheckOnlyReferenceTrafficPending(ioc, acceptor);
+    std::filesystem::remove_all(logDir);
+}
+
+TEST_CASE("a peer drops a coordinator reference that arrives after its plan", "[server][planning][tier2]")
+{
+    using namespace std::chrono_literals;
+    using Tcp         = boost::asio::ip::tcp;
+    auto const logDir = CkptDir("late_planning_reference");
+    std::filesystem::remove_all(logDir);
+    std::filesystem::create_directories(logDir);
+    boost::asio::io_context ioc;
+    Tcp::acceptor           acceptor{ioc, {boost::asio::ip::address_v4::loopback(), 0}};
+    auto const              peer = fmt::format("127.0.0.1:{}", acceptor.local_endpoint().port());
+    RankTopology const topology{.rank = Rank{1}, .worldSize = Rank{2}, .ranksPerPeer = 1, .peersPerNode = 1, .peers = {peer, "localhost"}};
+    std::promise<void> planned;
+    auto               coordinator = ServePeerRequests(
+        ioc,
+        acceptor,
+        [](auto const& request) { return std::pair{std::string{"{}"}, request.target().starts_with("/api/peer/localstateregistry/")}; },
+        planned.get_future().share());
+    TestServerProcess server;
+    StartTestServer(server, logDir / "server.log");
+    ActivateAndUploadRegistries(topology, {SerializedSliceRegistry(topology)});
+    PublishTestGlobalRegistry(topology);
+    planned.set_value();
+    REQUIRE(coordinator.wait_for(10s) == std::future_status::ready);
+    CHECK_NOTHROW(coordinator.get());
+    CHECK(server.Stop());
+    CheckOnlyReferenceTrafficPending(ioc, acceptor);
     std::filesystem::remove_all(logDir);
 }
 
@@ -2377,11 +2474,7 @@ TEST_CASE("a peer failure reaches the coordinator before local snapshot activati
     CHECK(resultBody.contains("peer shard Input/output error"));
     CHECK(PostToTestServer("/api/peer/writeckptcomplete/0/1/40", WriteCompletionBody("another error")) == boost::beast::http::status::ok);
     CHECK(server.Stop());
-    acceptor.non_blocking(true);
-    Tcp::socket               unexpected{ioc};
-    boost::system::error_code error;
-    acceptor.accept(unexpected, error);
-    CHECK((error == boost::asio::error::would_block || error == boost::asio::error::try_again));
+    CheckOnlyReferenceTrafficPending(ioc, acceptor);
     std::filesystem::remove_all(logDir);
 }
 
@@ -2422,8 +2515,11 @@ TEST_CASE("a coordinator failure survives later peer snapshot activation", "[ser
     CHECK(PostToTestServer("/api/peer/writeckptcomplete/0/0/40?fwd=2:4", WriteCompletionBody(failure)) == boost::beast::http::status::ok);
     CHECK(WaitForFinalizeFailure(server).contains(failure));
     REQUIRE(RequestTestQueue(Rank{2}, uint64_t{16}, int32_t{-1}) == boost::beast::http::status::ok);
-    auto queue = checkpoint::ipc::MsgQueue::Open(checkpoint::ipc::Message::RequestChannelName(0, 0));
+    auto queue   = checkpoint::ipc::MsgQueue::Open(checkpoint::ipc::Message::RequestChannelName(0, 0));
+    auto granted = std::async(std::launch::async, [&] { GrantReferenceRequest(ioc, acceptor); });
     ActivateTestSnapshot(queue, logDir / "iteration40", Rank{2});
+    REQUIRE(granted.wait_for(10s) == std::future_status::ready);
+    CHECK_NOTHROW(granted.get());
     queue.Push({checkpoint::ipc::Message::FinalizeSnapshot{
                    .sessionId  = checkpoint::ipc::SessionId::Default,
                    .globalRank = Rank{2},
@@ -2446,11 +2542,7 @@ TEST_CASE("a coordinator failure survives later peer snapshot activation", "[ser
     CHECK(forwardedTargets == std::vector<std::string>{"/api/peer/writeckptcomplete/0/0/40?fwd=3:4"});
     CHECK(forwardedBodies == std::vector<std::string>{WriteCompletionBody(failure)});
     CHECK(server.Stop());
-    acceptor.non_blocking(true);
-    Tcp::socket               unexpected{ioc};
-    boost::system::error_code error;
-    acceptor.accept(unexpected, error);
-    CHECK((error == boost::asio::error::would_block || error == boost::asio::error::try_again));
+    CheckOnlyReferenceTrafficPending(ioc, acceptor);
     std::filesystem::remove_all(logDir);
 }
 
@@ -2540,12 +2632,13 @@ TEST_CASE("the coordinator notifies peers after metadata is durable", "[server][
     CHECK_FALSE(std::filesystem::exists(checkpointDir / ".metadata"));
     auto waiting = std::async(std::launch::async, [] { WaitForCkptFinalize(0, -1); });
     CHECK(waiting.wait_for(3s) == std::future_status::timeout);
-    ActivateTestSnapshot(queue, logDir / "iteration41", Rank{0}, checkpoint::ipc::SnapshotId{41});
+    std::filesystem::create_directories(logDir / "iteration41");
+    ActivateTestSnapshot(queue, logDir / "iteration41", Rank{1}, checkpoint::ipc::SnapshotId{41});
     bool activated = false;
     for (size_t attempt = 0; attempt < 100; ++attempt)
     {
         auto const bytes = ReadWholeFile(logDir / "server.log");
-        activated        = std::string_view{bytes.data(), bytes.size()}.contains("Activated snapshot=41 rank=0");
+        activated        = std::string_view{bytes.data(), bytes.size()}.contains("Activated snapshot=41 rank=1");
         if (activated) { break; }
         std::this_thread::sleep_for(50ms);
     }
@@ -2565,12 +2658,24 @@ TEST_CASE("the coordinator notifies peers after metadata is durable", "[server][
     REQUIRE(status == std::future_status::ready);
     CHECK_NOTHROW(waiting.get());
     CHECK_NOTHROW(WaitForCkptFinalize(0, 40));
+    queue.Push({checkpoint::ipc::Message::SnapshotData{
+                   .sessionId   = checkpoint::ipc::SessionId::Default,
+                   .snapshotId  = checkpoint::ipc::SnapshotId{41},
+                   .globalRank  = Rank{1},
+                   .messageSize = sizeof(values),
+                   .offset      = 0,
+               }},
+               reinterpret_cast<char const*>(values.data()),
+               sizeof(values));
+    queue.Push({checkpoint::ipc::Message::FinalizeSnapshot{
+                   .sessionId  = checkpoint::ipc::SessionId::Default,
+                   .globalRank = Rank{1},
+                   .snapshotId = checkpoint::ipc::SnapshotId{41},
+               }},
+               nullptr,
+               0);
     CHECK(server.Stop());
-    acceptor.non_blocking(true);
-    Tcp::socket               unexpected{ioc};
-    boost::system::error_code error;
-    acceptor.accept(unexpected, error);
-    CHECK((error == boost::asio::error::would_block || error == boost::asio::error::try_again));
+    CheckOnlyReferenceTrafficPending(ioc, acceptor);
     std::filesystem::remove_all(logDir);
 }
 
@@ -2799,11 +2904,7 @@ TEST_CASE("peer durability waits for the coordinator notification", "[server][fi
             http::write(waitStream, request);
             std::this_thread::sleep_for(200ms);
             CHECK(waitStream.socket().available() == 0);
-            acceptor.non_blocking(true);
-            Tcp::socket               unexpected{ioc};
-            boost::system::error_code error;
-            acceptor.accept(unexpected, error);
-            CHECK((error == boost::asio::error::would_block || error == boost::asio::error::try_again));
+            CheckOnlyReferenceTrafficPending(ioc, acceptor);
             std::string const failure = "Checkpoint finalization failed for snapshot=40 rank=0: metadata Input/output error";
             auto const        result  = WriteCompletionBody(succeeds ? std::string_view{} : failure);
             CHECK(PostToTestServer("/api/peer/writeckptcomplete/0/0/40?fwd=1:2", result) == http::status::ok);
@@ -2831,9 +2932,7 @@ TEST_CASE("peer durability waits for the coordinator notification", "[server][fi
                 CHECK(response.body().contains(failure));
             }
             CHECK(server.Stop());
-            Tcp::socket noFeedback{ioc};
-            acceptor.accept(noFeedback, error);
-            CHECK((error == boost::asio::error::would_block || error == boost::asio::error::try_again));
+            CheckOnlyReferenceTrafficPending(ioc, acceptor);
             std::filesystem::remove_all(logDir);
         }
     }
@@ -2962,11 +3061,7 @@ TEST_CASE("a global registry failure releases waiting peer plans", "[server][pla
     } catch (std::runtime_error const& error) { observed = error.what(); }
     CHECK(observed.contains(failure));
     CHECK(server.Stop());
-    acceptor.non_blocking(true);
-    Tcp::socket               unexpected{ioc};
-    boost::system::error_code error;
-    acceptor.accept(unexpected, error);
-    CHECK((error == boost::asio::error::would_block || error == boost::asio::error::try_again));
+    CheckOnlyReferenceTrafficPending(ioc, acceptor);
     std::filesystem::remove_all(logDir);
 }
 
@@ -3451,7 +3546,7 @@ TEST_CASE("Service requests resume socket calls that a signal handler interrupts
 
     struct sigaction interrupting{};
     interrupting.sa_handler = +[](int) {};
-    ::sigemptyset(&interrupting.sa_mask);
+    sigemptyset(&interrupting.sa_mask);
     struct sigaction previous{};
     REQUIRE(::sigaction(SIGUSR2, &interrupting, &previous) == 0);
 
@@ -4366,18 +4461,17 @@ TEST_CASE("save_then_round_trip_validate", "[round-trip]")
         LoadStateRegistryFromPath(ctx, registryPath);
         tasks = StartClientThreads(ctx);
         REQUIRE_NOTHROW(RunOnAllRanks(ctx, &SaveCheckpointAndValidate, CkptDir("save_then_round_trip_validate")));
-        REQUIRE_NOTHROW(WaitForInprocServerWrites());
     } catch (...)
     {
         // Real failures (stale shm files, IPC bugs, etc.) propagate — the
         // pre-checks above already SKIP the known "this sandbox can't run
         // it" cases. Anything past that point is a regression worth seeing.
         if (!tasks.empty()) { JoinClientThreads(ctx, tasks); }
-        if (serverRunning) { StopInprocServer(); }
+        if (serverRunning) { WaitForAllServersToSpinDown(); }
         throw;
     }
     if (!tasks.empty()) { JoinClientThreads(ctx, tasks); }
-    if (serverRunning) { StopInprocServer(); }
+    if (serverRunning) { WaitForAllServersToSpinDown(); }
 }
 
 // Custom main registers the optional --registry argument.
@@ -4385,9 +4479,11 @@ int main(int argc, char* argv[])
 {
     if (argc == 2 && std::string_view{argv[1]} == ShmTestServerArg)
     {
-        RunServer();
+        RunServer(0);
+        WaitForAllServersToSpinDown();
         return EXIT_SUCCESS;
     }
+    if (argc >= 2 && std::string_view{argv[1]} == SvcRefChildArg) { return RunSvcRefChild(argc, argv); }
 
     Catch::Session session;
     std::string    registry;

@@ -1,6 +1,5 @@
 #pragma once
 #include "byte_storage.h"
-#include "distcp.h"
 #include "messages.h"
 #include "state.h"
 #include "tensor.h"
@@ -33,6 +32,10 @@ struct Session
         uint64_t writtenPayloadRangeBegin{0};
         uint64_t writtenPayloadRangeEnd{0};
         uint64_t writtenPayloadSize{0};
+
+        // Acquired during snapshotting
+        std::shared_ptr<SvcRef::InProc>        selfSvcRef;
+        std::shared_ptr<SvcRef::RemoteProcCli> coordinatorSvcRef;
     };
 
     struct RegistryState
@@ -44,6 +47,9 @@ struct Session
         bool                                                                  planningStarted{false};
         bool                                                                  planningReady{false};
         std::string                                                           planningFailure;
+
+        // Acquired during initial planning
+        std::shared_ptr<SvcRef::RemoteProcCli> coordinatorSvcRef;
     };
 
     struct Snapshot
@@ -62,11 +68,15 @@ struct Session
         std::unordered_set<checkpoint::ipc::Rank> writeCkptCompletedRanks;
         bool                                      complete{false};
         std::vector<std::string>                  failures;    // complete && failure.empty() implies success
+
+        // Dont spin down until we receive the coordinator's message signaling durability
+        std::shared_ptr<SvcRef::RemoteProcCli> durableSvcRef;
     };
 
     Server* const                         server;
     checkpoint::ipc::SessionId const      sessionId{checkpoint::ipc::SessionId::Invalid};
     RankTopology const                    topo;
+    std::string const                     selfPeer;
     std::filesystem::path const           workDir;
     std::chrono::system_clock::time_point start = std::chrono::system_clock::now();
 
