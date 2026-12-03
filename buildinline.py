@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 import hashlib
-import importlib
+import importlib.util
 import os
 import shutil
 import subprocess
