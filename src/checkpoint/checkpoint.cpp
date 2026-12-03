@@ -34,68 +34,16 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 
 using namespace std::chrono_literals;
 namespace cipc = checkpoint::ipc;
 
-template <typename TStream> static void TryCleanShutdown(TStream& stream)
-{
-    boost::system::error_code ec;
-    ec = stream.socket().shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
-    if (ec && ec != boost::system::errc::not_connected)
-    {    //
-        fmt::print(stderr, "[native_ckpt:cli][ERROR] Shutdown Error: {}\n", ec.what());
-    }
-}
-
-void SvcPing()
-{
-    SUPPRESS_WARNINGS_START
-    SUPPRESS_CLANG_WARNING("-Wexit-time-destructors")
-    static std::mutex PingMutex;
-    SUPPRESS_WARNINGS_END
-
-    std::scoped_lock lock(PingMutex);
-    auto             selfLoc   = boost::dll::this_line_location();
-    auto             svcExeLoc = selfLoc.parent_path() / "checkpoint_server";
-    if (TryConnectToCheckpointService()) { return; }
-    if (checkpoint::config::GetConfigValue<checkpoint::config::SvcDisableAutoLaunch>())
-    {
-        throw std::runtime_error("Externally managed checkpoint service is unavailable");
-    }
-
-    try
-    {
-        boost::asio::io_context    ctx;
-        boost::asio::readable_pipe output(ctx);
-        boost::process::process    proc(ctx, svcExeLoc, {}, boost::process::process_stdio{.in = {}, .out = output, .err = stderr});
-        std::string                line;
-        boost::system::error_code  ec;
-        do { boost::asio::read_until(output, boost::asio::dynamic_buffer(line), '\n', ec); } while (ec == boost::asio::error::interrupted);
-        proc.detach();
-    } catch (std::exception const& ex)
-    {
-        fmt::print(stderr,
-                   "[native_ckpt:cli][ERROR] Exception in SvcPing from {} svcbin={}: {}\n",
-                   selfLoc.string(),
-                   svcExeLoc.string(),
-                   ex.what());
-        throw;
-    }
-
-    // Both the elected daemon and losing candidates write READY only after the
-    // elected service answers a ping. The two short attempts inside TryConnect
-    // cover a final scheduling edge without a second readiness policy here.
-    if (!TryConnectToCheckpointService()) { throw std::runtime_error("Failed to start or connect to checkpoint service"); }
-}
-
-static uint32_t ServerIndex(StateTree const& registry)
+static uint16_t ServerIndex(StateTree const& registry)
 {
     auto const& topo        = registry.Topo();
     auto const  serverIndex = (static_cast<uint32_t>(topo.rank) / topo.ranksPerPeer) % topo.peersPerNode;
-    return serverIndex;
+    return static_cast<uint16_t>(serverIndex);
 }
 
 static auto LocalServiceRequest(uint32_t serverIndex, std::string const& target, std::string const& body)
@@ -114,7 +62,6 @@ static auto LocalServiceRequest(uint32_t serverIndex, std::string const& target,
         [[maybe_unused]] auto endpoint = stream.connect(results, ec);
         if (ec) { continue; }
 
-        static constexpr int                                         HttpVersion11 = 11;
         boost::beast::http::request<boost::beast::http::string_body> req{boost::beast::http::verb::post, target, HttpVersion11};
         req.set(boost::beast::http::field::host, fmt::format("localhost:{}", port));
         req.set(boost::beast::http::field::content_type, "application/octet-stream");
@@ -150,38 +97,6 @@ static uint8_t ResolveClientQueueCount(RankTopology const& topo)
         configuredQueueCount = cipc::ExplicitSizeDefaultQueueCount;
     }
     return cipc::ResolveQueueCount(topo.ranksPerPeer, configuredQueueCount);
-}
-
-void SvcStop()
-{
-    SUPPRESS_WARNINGS_START
-    SUPPRESS_CLANG_WARNING("-Wexit-time-destructors")
-    static std::mutex PingMutex;
-    SUPPRESS_WARNINGS_END
-
-    std::scoped_lock lock(PingMutex);
-    if (!TryConnectToCheckpointService()) { return; }
-    LocalServiceRequest(0, "/api/stop", {});
-}
-
-void SvcSpinDown()
-{
-    SUPPRESS_WARNINGS_START
-    SUPPRESS_CLANG_WARNING("-Wexit-time-destructors")
-    static std::mutex SpinDownMutex;
-    SUPPRESS_WARNINGS_END
-
-    std::scoped_lock lock(SpinDownMutex);
-
-    if (!TryConnectToCheckpointService()) { return; }
-
-    LocalServiceRequest(0, "/api/spindown", {});
-    auto const deadline = std::chrono::steady_clock::now() + 30s;
-    while (TryConnectToCheckpointService())
-    {
-        if (std::chrono::steady_clock::now() >= deadline) { throw std::runtime_error("Checkpoint service shutdown timed out"); }
-        std::this_thread::sleep_for(20ms);
-    }
 }
 
 void WaitForCkptFinalize(uint32_t sessionId, int64_t iteration)
@@ -272,7 +187,6 @@ struct CheckpointWriter
 #endif
         try
         {
-            SvcPing();
             std::ostringstream ostr;
             serdes::WriteBlobWithSize<uint16_t>(ostr, "");
             StateSerDes::WriteTopology(ostr, topo);
@@ -664,6 +578,7 @@ void WaitForCheckpointSave(StateTree const& snapshotRegistry)
 void FinalizeStateRegistry(StateTree& localRegistry)
 {
     if (!localRegistry.IsFinalized()) { localRegistry.FinalizeRegistry(); }
+    localRegistry.svcref = SvcRef::CliAcquireLocalProc(ServerIndex(localRegistry));
     CheckpointWriter::SendStateRegistry(localRegistry);
 }
 
@@ -706,6 +621,3 @@ std::unique_ptr<DeviceContext> DeviceContext::CreateDeviceContext(DeviceId devic
                                          "is this build missing PHOENIX_BUILD_CUDA / PHOENIX_BUILD_METAL?",
                                          device));
 }
-
-void SvcDecrRef()
-{}

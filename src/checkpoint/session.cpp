@@ -1,4 +1,5 @@
 #include "session.h"
+#include "distcp.h"
 #include "logging.h"
 #include "net_utils.h"
 #include "server.h"
@@ -13,6 +14,7 @@
 #include <boost/iostreams/filter/zlib.hpp>
 #include <boost/iostreams/filtering_stream.hpp>
 #include <boost/iostreams/stream.hpp>
+#include <mutex>
 #include <utility>
 
 namespace cipc  = checkpoint::ipc;
@@ -118,13 +120,16 @@ void Session::AsyncWorkFinalizeSnapshot_(cipc::Message::FinalizeSnapshot const& 
     bool const onCoordinatorPeer = static_cast<uint32_t>(hdr.globalRank) / topo.ranksPerPeer == 0;
     bool const notifyCoordinator = !onCoordinatorPeer;
 
-    Snapshot*      snapshotPtr      = nullptr;
-    SnapshotState* snapshotStatePtr = nullptr;
-    {
+    auto [snapshotPtr, snapshotStatePtr, svcRef, crdSvcRef] = [&] {
         std::scoped_lock lock(mutex);
-        snapshotPtr      = snapshots.at(hdr.snapshotId).get();
-        snapshotStatePtr = snapshotPtr->snapshotStateForRank.at(hdr.globalRank).get();
-    }
+        auto*            snapshotPtr1      = snapshots.at(hdr.snapshotId).get();
+        auto*            snapshotStatePtr1 = snapshotPtr1->snapshotStateForRank.at(hdr.globalRank).get();
+        assert(snapshotStatePtr1->selfSvcRef);
+        auto svcRef1    = std::move(snapshotStatePtr1->selfSvcRef);
+        auto crdSvcRef1 = std::move(snapshotStatePtr1->coordinatorSvcRef);
+        return std::tuple{snapshotPtr1, snapshotStatePtr1, std::move(svcRef1), std::move(crdSvcRef1)};
+    }();
+
     auto& snapshot      = *snapshotPtr;
     auto& snapshotState = *snapshotStatePtr;
 
@@ -179,6 +184,7 @@ void Session::AsyncWorkFinalizeSnapshot_(cipc::Message::FinalizeSnapshot const& 
         {
             std::unordered_map<std::string, uint64_t> blobSizes;
             auto const                                otherRanks = static_cast<size_t>(topo.worldSize) - 1;
+            auto const                                deadline   = std::chrono::steady_clock::now() + ServerWaitTimeout;
             while (true)
             {
                 {
@@ -196,6 +202,10 @@ void Session::AsyncWorkFinalizeSnapshot_(cipc::Message::FinalizeSnapshot const& 
                          otherRanks);
                 }
                 if (stopRequested) { throw std::runtime_error("Stop requested while waiting for ranks to write checkpoint"); }
+                if (std::chrono::steady_clock::now() >= deadline)
+                {
+                    throw std::runtime_error("Timed out waiting for ranks to write checkpoint");
+                }
 
                 std::this_thread::sleep_for(std::chrono::seconds(1));
             }
@@ -218,13 +228,11 @@ void Session::AsyncWorkFinalizeSnapshot_(cipc::Message::FinalizeSnapshot const& 
             }
             // Rank 0 joins last, so the set is now world-size: every shard and the metadata
             // are on disk and the checkpoint is loadable.
-            // This raw marker has a strict schema consumed by CI.
-            fmt::print(stderr,
-                       "[native_ckpt:svr][{}][PERF] Snapshot={} Durable ranks={} | Time(us): activate_to_durable_us={}\n",
-                       *this,
-                       hdr.snapshotId,
-                       static_cast<size_t>(topo.worldSize),
-                       durableUs.count());
+            INFO("[{}][PERF] Snapshot={} Durable ranks={} | Time(us): activate_to_durable_us={}\n",
+                 *this,
+                 hdr.snapshotId,
+                 static_cast<size_t>(topo.worldSize),
+                 durableUs.count());
             PERF() << tel::span::SvrDurable::End{.id = {.sessionId = sessionId, .rank = Rank{0}, .snapshotId = hdr.snapshotId}};
             BroadcastWriteCkptCompleteToPeers_(snapshot);
             {
@@ -416,7 +424,7 @@ void Session::RelayGlobalRegistryToPeers(std::string_view const& registry, size_
 }
 
 Session::Session(Server* serverIn LFTBND, cipc::SessionId sessionIdIn, std::filesystem::path workDirIn, RankTopology topoIn) :
-    server(serverIn), sessionId(sessionIdIn), topo(std::move(topoIn)), workDir(std::move(workDirIn))
+    server(serverIn), sessionId(sessionIdIn), topo(std::move(topoIn)), selfPeer(topo.peers[PeerIndex()]), workDir(std::move(workDirIn))
 {}
 
 Session::Snapshot& Session::GetSnapshot_(cipc::SnapshotId snapshotId) LFTBND
@@ -471,8 +479,7 @@ void Session::Handle(cipc::Message::LocalStateRegistry const& hdr, std::span<cha
         {
             registeredRegistry = std::move(localRegistry);
             registryAccepted   = true;
-            asyncTasks.emplace_back(
-                std::async(std::launch::async | std::launch::deferred, &Session::AsyncWorkReceiveLocalStateRegistry_, this, rank));
+            asyncTasks.emplace_back(std::async(std::launch::async, &Session::AsyncWorkReceiveLocalStateRegistry_, this, rank));
         }
     }
 
@@ -569,6 +576,9 @@ void Session::Handle(cipc::Message::ActivateSnapshot const& hdr, std::span<char 
             });
         }
     }
+    // The coordinator can take long to answer, so its reference is acquired before the session is locked.
+    std::shared_ptr<SvcRef::RemoteProcCli> coordinatorSvcRef;
+    if (!IsCoordinatorPeer()) { coordinatorSvcRef = SvcRef::CliAcquireRemoteProc(topo.peers[0], selfPeer); }
     bool                                  beginDurableSpan = false;
     std::chrono::system_clock::time_point durableStartedAt;
     {
@@ -603,6 +613,12 @@ void Session::Handle(cipc::Message::ActivateSnapshot const& hdr, std::span<char 
         snapshotState->snapshotRegistry = registry;
         snapshotState->startedAt        = hdr.startedAt;
         snapshotState->snapshotData     = ByteStorage(payloadSize);
+        snapshotState->selfSvcRef       = SvcRef::AcquireInProc();
+        if (!IsCoordinatorPeer()) { snapshotState->coordinatorSvcRef = std::move(coordinatorSvcRef); }
+        if (!IsCoordinatorPeer() && !snapshot->complete && !snapshot->durableSvcRef)
+        {
+            snapshot->durableSvcRef = snapshotState->coordinatorSvcRef;
+        }
         snapshot->snapshotStateForRank.emplace(hdr.globalRank, std::move(snapshotState));
     }
     if (beginDurableSpan && IsCoordinatorPeer())
@@ -664,7 +680,7 @@ void Session::Handle(cipc::Message::FinalizeSnapshot const& hdr, std::span<char 
     }
     {
         std::scoped_lock lock(mutex);    // local registry uploads can arrive on concurrent HTTP handlers
-        asyncTasks.emplace_back(std::async(std::launch::async | std::launch::deferred, &Session::AsyncWorkFinalizeSnapshot_, this, hdr));
+        asyncTasks.emplace_back(std::async(std::launch::async, &Session::AsyncWorkFinalizeSnapshot_, this, hdr));
     }
 }
 
@@ -676,21 +692,24 @@ static void FailPlanning(Session& session, std::string failure)
     if (session.stopRequested) { return; }
     ERR("[{}] Snapshot planning failed: {}", session, session.sessionState.planningFailure);
     auto const message = session.sessionState.planningFailure;
-    session.asyncTasks.emplace_back(std::async(std::launch::async, [&session, message] {
-        std::ostringstream result;
-        serdes::WriteBlobWithSize<uint32_t>(result, message);
-        auto const body      = result.str();
-        auto const firstPeer = session.IsCoordinatorPeer() ? size_t{1} : size_t{0};
-        auto const lastPeer  = session.IsCoordinatorPeer() ? session.topo.peers.size() : size_t{1};
-        for (size_t peer = firstPeer; peer < lastPeer; ++peer)
-        {
-            try
+    session.asyncTasks.emplace_back(std::async(
+        std::launch::async, [&session, message, coordinatorSvcRefIn = std::move(session.sessionState.coordinatorSvcRef)] mutable {
+            // The reference ends with the task, not with the future that keeps the task's captures.
+            auto const         coordinatorSvcRef = std::move(coordinatorSvcRefIn);
+            std::ostringstream result;
+            serdes::WriteBlobWithSize<uint32_t>(result, message);
+            auto const body      = result.str();
+            auto const firstPeer = session.IsCoordinatorPeer() ? size_t{1} : size_t{0};
+            auto const lastPeer  = session.IsCoordinatorPeer() ? session.topo.peers.size() : size_t{1};
+            for (size_t peer = firstPeer; peer < lastPeer; ++peer)
             {
-                SendToPeerWithRetries(
-                    session, session.topo.peers[peer], body, fmt::format("/api/peer/globalregistry/{}", session.sessionId), {});
-            } catch (std::exception const& error) { ERR("[{}] Failed to propagate planning error: {}", session, error.what()); }
-        }
-    }));
+                try
+                {
+                    SendToPeerWithRetries(
+                        session, session.topo.peers[peer], body, fmt::format("/api/peer/globalregistry/{}", session.sessionId), {});
+                } catch (std::exception const& error) { ERR("[{}] Failed to propagate planning error: {}", session, error.what()); }
+            }
+        }));
 }
 
 void Session::HandleGlobalRegistry(std::shared_ptr<StateTree> globalRegistry, std::string failure)
@@ -703,6 +722,7 @@ try
         {
             std::scoped_lock lock(mutex);
             sessionState.planningFailure = std::move(failure);
+            sessionState.coordinatorSvcRef.reset();
         }
         return;
     }
@@ -884,6 +904,7 @@ try
     sessionState.globalRegistry          = std::move(globalRegistry);
     sessionState.snapshotRegistryForRank = std::move(registries);
     sessionState.planningReady           = true;
+    sessionState.coordinatorSvcRef.reset();
 } catch (std::exception const& error) { FailPlanning(*this, error.what()); }
 
 void Session::HandleLocalStateRegistry(Rank recvRank, std::shared_ptr<StateTree> const& registry)
@@ -984,6 +1005,7 @@ void Session::HandleLocalStateRegistry(Rank recvRank, std::shared_ptr<StateTree>
         sessionState.planningStarted = true;
         auto globalRegistry          = sessionState.globalRegistry;
         asyncTasks.emplace_back(std::async(std::launch::async, [this, globalRegistry] {
+            auto const selfSvcRef = SvcRef::AcquireInProc();
             try
             {
                 globalRegistry->FinalizeRegistry();
@@ -996,8 +1018,17 @@ void Session::HandleLocalStateRegistry(Rank recvRank, std::shared_ptr<StateTree>
     } catch (std::exception const& error) { FailPlanning(*this, error.what()); }
 }
 
+// No one calls this right now but maybe we should use this to release the svc-reference
 void Session::Handle(cipc::Message::FinalizeSession const& /* hdr */, std::span<char const> /* buf */)
 {}
+/* {
+    // Release the self-ref no longer need the session alive
+    std::scoped_lock lock(mutex);
+    asyncTasks.emplace_back(std::async(std::launch::async, [this, asyncTasksActive = std::move(asyncTasks)] mutable {
+        auto svcRef = std::move(selfSvcRef);    // This is the last thing a session needs to be active for
+        asyncTasksActive.clear();
+    }));
+} */
 
 bool Session::ResolveSnapshotId(int64_t iteration, cipc::SnapshotId& out) const
 {
@@ -1026,15 +1057,30 @@ bool Session::ResolveSnapshotId(int64_t iteration, cipc::SnapshotId& out) const
 void Session::AsyncWorkReceiveLocalStateRegistry_(Rank const& rank)
 try
 {
+    auto const                 selfSvcRef = SvcRef::AcquireInProc();
     std::shared_ptr<StateTree> registry;
     {
         std::scoped_lock lock(mutex);
         if (!IsCoordinatorPeer()) { receivedFrom.insert(rank); }    // Otherwise HandleLocalStateRegistry will do it
         registry = sessionState.localRegistryForRank.at(rank);
     }
-    if (IsCoordinatorPeer()) { HandleLocalStateRegistry(rank, std::move(registry)); }
+    if (IsCoordinatorPeer()) { HandleLocalStateRegistry(rank, registry); }
     else
     {
+        bool linked = false;    // Needed to make sure the coordinator reference doesnt happen while holding the lock
+        {
+            std::scoped_lock lock(mutex);
+            linked = sessionState.coordinatorSvcRef != nullptr;
+        }
+        if (!linked)
+        {
+            auto             reference = SvcRef::CliAcquireRemoteProc(topo.peers[0], selfPeer);
+            std::scoped_lock lock(mutex);
+            if (!sessionState.coordinatorSvcRef && !sessionState.planningReady && sessionState.planningFailure.empty())
+            {
+                sessionState.coordinatorSvcRef = std::move(reference);
+            }
+        }
         // Send to coordinator
         std::ostringstream body;
         StateSerDes::Write(body, *registry, StateNode::Handle::Root);

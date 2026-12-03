@@ -59,6 +59,7 @@ try
     auto               parsed = bpo::command_line_parser(argc, argv).options(desc).allow_unregistered().run();
     bpo::store(parsed, vm);
     bpo::notify(vm);
+    if (Ctx.outofproc) { ::setenv("NATIVE_CKPT_SERVER_DISABLE_INPROC", "1", 1); }    // NOLINT(concurrency-mt-unsafe)
 
     auto                     unrecognized = bpo::collect_unrecognized(parsed.options, bpo::include_positional);
     std::vector<std::string> benchArgStrings;
@@ -80,7 +81,11 @@ try
 
     LoadStateRegistryFromPath(Ctx, stateRegistry);
 
-    auto tasks = StartClientThreads(Ctx);
+    struct ClientThreads    // NOLINT(cppcoreguidelines-special-member-functions)
+    {
+        std::vector<std::thread> tasks;
+        ~ClientThreads() { JoinClientThreads(Ctx, tasks); }
+    } clients{StartClientThreads(Ctx)};
 
     std::vector<char*> benchArgv;
     benchArgv.reserve(benchArgStrings.size());
@@ -90,7 +95,7 @@ try
     benchmark::RunSpecifiedBenchmarks();
     benchmark::Shutdown();
 
-    JoinClientThreads(Ctx, tasks);
+    JoinClientThreads(Ctx, clients.tasks);
     if (CheckpointsSaved)
     {
         for (uint32_t snapshot = 1; snapshot <= NumSnapshots; ++snapshot)
@@ -98,18 +103,14 @@ try
             WaitForCkptFinalize(static_cast<uint32_t>(Ctx.globalRegistry->SessionId()), snapshot);
         }
     }
-    if (!Ctx.outofproc)
-    {
-        // Keep disk I/O outside BM_SaveCheckpoint while ensuring the in-process
-        // daemon is not torn down with background DCP writes still in flight.
-        WaitForInprocServerWrites();
-        StopInprocServer();
-    }
+    Ctx.localRegistries.clear();
+    if (!Ctx.outofproc) { WaitForAllServersToSpinDown(); }
 
     return 0;
 } catch (std::exception const& e)
 {
-    if (!Ctx.outofproc) { StopInprocServer(); }
+    Ctx.localRegistries.clear();
+    if (!Ctx.outofproc) { WaitForAllServersToSpinDown(); }
     fmt::print(stderr, "Exception: {}\n", e.what());
     return 1;
 }

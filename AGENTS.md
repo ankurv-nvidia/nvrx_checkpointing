@@ -35,12 +35,6 @@
 
 - Pushing an agent branch alone does not start a pipeline; do not defer an
   agent-branch push because another pipeline is active.
-- Group jobs by passed, running, waiting, warnings or failures, and manual status.
-- For running jobs, identify the execution cluster from the JET config or
-  scheduler context, not the job's `CLUSTER` environment variable.
-- Distinguish active work from Slurm queueing and report the estimated
-  remaining wait as a relative duration.
-- Include job IDs and summarize the reason for every warning, failure, or wait.
 
 ## Task Setup
 
@@ -61,8 +55,3 @@
 ## Working Files
 
 - Use `CLAUDE.local.md` for local sandbox and development notes; it is gitignored.
-
-## Naming Conventions
-
-- Prefix new CMake options with `PHOENIX_` to match the existing build.
-- Keep strict development checks enabled by default in the `dev` preset and editable installations.

@@ -336,7 +336,10 @@ void LoadStateRegistryFromPath(CheckpointTestContext& ctx, std::filesystem::path
 
     auto const requestedNodes = static_cast<uint16_t>(static_cast<uint32_t>(ctx.worldSize) / ctx.ranksPerNode);
 
-    if (!ctx.outofproc) { RunInprocServer(requestedNodes); }
+    if (!ctx.outofproc)
+    {
+        for (uint16_t i = 0; i < requestedNodes; ++i) { EnsureInprocServer(i); }
+    }
     std::vector<std::string> peers;
     peers.reserve(requestedNodes);
     for (uint16_t i = 0; i < requestedNodes; ++i) { peers.emplace_back(fmt::format("localhost:{}", cipc::Message::Port + i)); }

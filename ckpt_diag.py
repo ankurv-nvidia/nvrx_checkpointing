@@ -127,69 +127,73 @@ def _core_fingerprint(path: Path) -> tuple[int, int, int, int]:
     return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_size
 
 
-def enable_checkpoint_server_core_dumps(executable: Path | str, log_dir: Path | str | None = None) -> None:  # noqa: C901
-    """Enable inherited kernel dumps and register collection at process exit."""
+def _linux_enable_checkpoint_server_core_dumps(executable: Path | str, log_dir: Path | str | None = None) -> None:
     global _CORE_CAPTURE  # noqa: PLW0603
-    if sys.platform != "linux" or os.environ.get("NATIVE_CKPT_SERVER_CORE_DUMP", "1") == "0":
-        return
-    try:
-        for kind, name, option in ((resource.RLIMIT_CORE, "core", "-c"), (resource.RLIMIT_FSIZE, "file size", "-f")):
-            try:
-                _soft, hard = resource.getrlimit(kind)
-                try:
-                    resource.setrlimit(kind, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
-                except (OSError, ValueError):
-                    resource.setrlimit(kind, (hard, hard))
-                    if hard != resource.RLIM_INFINITY:
-                        _core_warning(
-                            f"inherited hard {name} limit is {hard} bytes; full cores are not guaranteed. "
-                            f"Set 'ulimit {option} unlimited' before launching the training job.",
-                        )
-            except (OSError, ValueError) as exc:
-                _core_warning(f"cannot raise the inherited {name} limit: {exc}")
+    for kind, name, option in ((resource.RLIMIT_CORE, "core", "-c"), (resource.RLIMIT_FSIZE, "file size", "-f")):
         try:
-            (_PROC_ROOT / "self/coredump_filter").write_text("0x1ff")
-        except OSError as exc:
-            _core_warning(f"cannot include all CPU mapping types in inherited cores: {exc}")
-        if os.environ.get("LOCAL_RANK", os.environ.get("SLURM_LOCALID", "0")) != "0":
-            return
-        with _CORE_LOCK:
-            if _CORE_CAPTURE is not None:
-                pinned = os.fstat(_CORE_CAPTURE.executable_fd)
-                requested = Path(executable).stat()
-                if (pinned.st_dev, pinned.st_ino) != (requested.st_dev, requested.st_ino):
-                    _CORE_CAPTURE.ambiguous = True
+            _soft, hard = resource.getrlimit(kind)
+            try:
+                resource.setrlimit(kind, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+            except (OSError, ValueError):
+                resource.setrlimit(kind, (hard, hard))
+                if hard != resource.RLIM_INFINITY:
                     _core_warning(
-                        "daemon executable changed during collection; "
-                        "raw cores remain at the kernel destination to prevent incorrect pairing",
+                        f"inherited hard {name} limit is {hard} bytes; full cores are not guaranteed. "
+                        f"Set 'ulimit {option} unlimited' before launching the training job.",
                     )
-                    return
-                _CORE_CAPTURE.log_dirs.update(_core_log_dirs(log_dir))
-                return
-            pattern = _CORE_PATTERN_PATH.read_text().strip()
-            try:
-                uses_pid = int((_PROC_ROOT / "sys/kernel/core_uses_pid").read_text().strip()) != 0
-            except FileNotFoundError:
-                uses_pid = False
-            executable_fd = os.open(executable, os.O_RDONLY | os.O_CLOEXEC)
-            try:
-                capture = _CoreCapture(
-                    executable_fd,
-                    time.time(),
-                    _core_log_dirs(log_dir),
-                    core_pattern=pattern,
-                    core_uses_pid=uses_pid,
-                    working_dir=Path.cwd().resolve(),
-                    executable_path=Path(f"/proc/self/fd/{executable_fd}").readlink(),
+        except (OSError, ValueError) as exc:
+            _core_warning(f"cannot raise the inherited {name} limit: {exc}")
+    try:
+        (_PROC_ROOT / "self/coredump_filter").write_text("0x1ff")
+    except OSError as exc:
+        _core_warning(f"cannot include all CPU mapping types in inherited cores: {exc}")
+    if os.environ.get("LOCAL_RANK", os.environ.get("SLURM_LOCALID", "0")) != "0":
+        return
+    with _CORE_LOCK:
+        if _CORE_CAPTURE is not None:
+            pinned = os.fstat(_CORE_CAPTURE.executable_fd)
+            requested = Path(executable).stat()
+            if (pinned.st_dev, pinned.st_ino) != (requested.st_dev, requested.st_ino):
+                _CORE_CAPTURE.ambiguous = True
+                _core_warning(
+                    "daemon executable changed during collection; raw cores remain at the kernel destination to prevent incorrect pairing",
                 )
-                capture.initial_cores = {path: _core_fingerprint(path) for path in _core_paths(capture) if path.is_file()}
-            except (OSError, ValueError, RuntimeError):
-                os.close(executable_fd)
-                raise
-            _CORE_CAPTURE = capture
-            atexit.register(_finish_core_collection)
-    except (OSError, ValueError, RuntimeError) as exc:
-        _core_warning(f"cannot initialize collection: {exc}")
+                return
+            _CORE_CAPTURE.log_dirs.update(_core_log_dirs(log_dir))
+            return
+        pattern = _CORE_PATTERN_PATH.read_text().strip()
+        try:
+            uses_pid = int((_PROC_ROOT / "sys/kernel/core_uses_pid").read_text().strip()) != 0
+        except FileNotFoundError:
+            uses_pid = False
+        executable_fd = os.open(executable, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            capture = _CoreCapture(
+                executable_fd,
+                time.time(),
+                _core_log_dirs(log_dir),
+                core_pattern=pattern,
+                core_uses_pid=uses_pid,
+                working_dir=Path.cwd().resolve(),
+                executable_path=Path(f"/proc/self/fd/{executable_fd}").readlink(),
+            )
+            capture.initial_cores = {path: _core_fingerprint(path) for path in _core_paths(capture) if path.is_file()}
+        except (OSError, ValueError, RuntimeError):
+            os.close(executable_fd)
+            raise
+        _CORE_CAPTURE = capture
+        atexit.register(_finish_core_collection)
+
+
+def enable_checkpoint_server_core_dumps(executable: Path | str, log_dir: Path | str | None = None) -> None:
+    """Enable inherited kernel dumps and register collection at process exit."""
+    if os.environ.get("NATIVE_CKPT_SERVER_CORE_DUMP", "1") == "0":
+        return
+    if sys.platform == "linux":
+        try:
+            _linux_enable_checkpoint_server_core_dumps(executable, log_dir)
+        except (OSError, ValueError, RuntimeError) as exc:
+            _core_warning(f"cannot initialize collection: {exc}")
 
 
 def _core_pending(pid: int) -> bool:
