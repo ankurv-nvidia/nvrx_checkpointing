@@ -14,7 +14,6 @@ import sys
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from itertools import count
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
@@ -120,7 +119,6 @@ def save(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType]:
     monkeypatch.setattr(module, "diagnose_checkpoint_server_failure", lambda _error: None)
     module._test_writers = {}
     yield module
-    module._backend_contexts.clear()
     module._pending = None
     if isinstance(module._executor, ThreadPoolExecutor):
         module._executor.shutdown(wait=True)
@@ -140,32 +138,30 @@ def _writer_for(save: ModuleType, namespace: object = None) -> object:
     if namespace not in save._test_writers:
         rank = namespace.rank() if isinstance(namespace, _WriterNamespace) else 0
         size = namespace.size() if isinstance(namespace, _WriterNamespace) else 1
-        save._test_writers[namespace] = save.checkpoint.model_state.create_root(
+        save._test_writers[namespace] = save.CheckpointWriter(
             1000 + len(save._test_writers),
             rank,
             size,
-            peers=["localhost"],
-            ranks_per_peer=size,
+            ordered_peers=peers.OrderedPeers(("localhost",), size),
         )
     return save._test_writers[namespace]
 
 
 def _save_args(save: ModuleType, *args: object, **kwargs: object) -> object:
-    if "writer" not in kwargs:
-        kwargs["writer"] = _writer_for(save)
     return save.SaveCheckpointArgs(*args, **kwargs)
 
 
 def _submit_state(save: ModuleType, state: dict, directory: Path, **kwargs: object) -> Future[None]:
     namespace = kwargs.pop("namespace", None)
-    root = kwargs.pop("writer") if "writer" in kwargs else _writer_for(save, namespace)
-    request = save.save_state_dict_checkpoint(state, directory, writer=root, async_save=True, **kwargs)
+    writer = kwargs.pop("writer") if "writer" in kwargs else _writer_for(save, namespace)
+    request = save.save_state_dict_checkpoint(state, directory, writer=writer, async_save=True, **kwargs)
     assert request is save._pending
     return request.future
 
 
 def _save_iteration(save: ModuleType, iteration: int, **kwargs: object) -> None:
-    save.save_checkpoint(_save_args(save, iteration, object(), None, None, 0, **kwargs))
+    writer = kwargs.pop("writer") if "writer" in kwargs else _writer_for(save)
+    save.save_checkpoint(_save_args(save, iteration, object(), None, None, 0, **kwargs), writer=writer)
 
 
 def _record_tracker(save: ModuleType, monkeypatch: pytest.MonkeyPatch, events: list, event: object) -> None:
@@ -178,19 +174,15 @@ def _record_tracker(save: ModuleType, monkeypatch: pytest.MonkeyPatch, events: l
     monkeypatch.setattr(save, "maybe_msc", SimpleNamespace(open=tracker))
 
 
-def _mock_registration(save: ModuleType, monkeypatch: pytest.MonkeyPatch, root: object) -> None:
+def _mock_registration(save: ModuleType, root: object) -> None:
     root.session_id = 123
     root.globalRank = 0
     root.globalWorldSize = 1
     root.register_state_dict = lambda _state: None
-    save._backend_contexts[root] = root, 123, count(40), ()
-    public_save = save.save_state_dict_checkpoint
-
-    def submit(state: dict, directory: Path, *, writer: object, **kwargs: object) -> object:
-        root.globalRank = writer.globalRank
-        return public_save(state, directory, writer=root, **kwargs)
-
-    monkeypatch.setattr(save, "save_state_dict_checkpoint", submit)
+    writer = _writer_for(save)
+    writer.root = root
+    writer.schema = ()
+    writer.snapshot_id = 39
 
 
 def _complete_future(future: Future[None], fn: Callable[..., None], *args: object) -> Future[None]:
@@ -358,7 +350,7 @@ def test_nonzero_global_rank_does_not_publish_or_delete_checkpoints(
     save: ModuleType,
     retention: SimpleNamespace,
 ) -> None:
-    _save_iteration(save, 120, writer=SimpleNamespace(globalRank=4))
+    _save_iteration(save, 120, writer=SimpleNamespace(root=SimpleNamespace(globalRank=4)))
     retention.wait()
 
     assert retention.tracker.read_text() == "100"
@@ -452,16 +444,16 @@ def test_retention_waits_for_successful_durable_completion(
     monkeypatch.setattr(save, "get_rng_state", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(save, "get_rerun_state_machine", lambda: SimpleNamespace(state_dict=lambda **_kwargs: {}))
     monkeypatch.setattr(save, "generate_state_dict", lambda *_args, **_kwargs: {})
-    _mock_registration(save, monkeypatch, Root())
+    _mock_registration(save, Root())
     monkeypatch.setattr(save, "_executor", ManualExecutor())
     monkeypatch.setattr(save.checkpoint, "wait_for_ckpt_finalize", wait_for_finalize)
 
     if not async_save and failure:
         with pytest.raises(RuntimeError, match="failed during background execution") as raised:
-            save.save_checkpoint(save_args)
+            save.save_checkpoint(save_args, writer=_writer_for(save))
         assert str(raised.value.__cause__) == "checkpoint durability failed"
     else:
-        save.save_checkpoint(save_args)
+        save.save_checkpoint(save_args, writer=_writer_for(save))
     if async_save:
         _complete_async_retention_save(save, retention, future, waits.pop(), failure)
     retention.wait()
@@ -638,7 +630,7 @@ def test_async_finalize_wait_starts_after_client_send(
     monkeypatch.setattr(save, "get_rerun_state_machine", lambda: SimpleNamespace(state_dict=lambda **_kwargs: {}))
     monkeypatch.setattr(save, "generate_state_dict", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(save, "get_checkpoint_name", lambda *_args, **_kwargs: tmp_path / "iter_0000040")
-    _mock_registration(save, monkeypatch, Root())
+    _mock_registration(save, Root())
     monkeypatch.setattr(save, "_executor", ImmediateExecutor())
     monkeypatch.setattr(
         save.checkpoint,
@@ -646,7 +638,7 @@ def test_async_finalize_wait_starts_after_client_send(
         lambda _session, _iteration: events.append("wait_for_finalize"),
     )
 
-    save.save_checkpoint(save_args)
+    save.save_checkpoint(save_args, writer=_writer_for(save))
 
     assert events == ["save_async", "client_send_complete", "submit_finalize_wait", "wait_for_finalize"]
 
@@ -693,11 +685,11 @@ def test_async_finalize_publishes_inside_its_iteration_span(
     monkeypatch.setattr(save, "get_rerun_state_machine", lambda: SimpleNamespace(state_dict=lambda **_kwargs: {}))
     monkeypatch.setattr(save, "generate_state_dict", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(save, "get_checkpoint_name", lambda *_args, **_kwargs: tmp_path / "iter_0000040")
-    _mock_registration(save, monkeypatch, Root())
+    _mock_registration(save, Root())
     monkeypatch.setattr(save, "_executor", ImmediateExecutor())
     _record_tracker(save, monkeypatch, events, "publish 40")
     monkeypatch.setattr(save.checkpoint, "wait_for_ckpt_finalize", lambda _session, _iteration: None)
-    save.save_checkpoint(save_args)
+    save.save_checkpoint(save_args, writer=_writer_for(save))
     monkeypatch.setattr(save, "managed_span", managed_span)
 
     save.maybe_finalize_async_save(blocking=True)
@@ -757,19 +749,19 @@ def test_finalize_failure_preserves_tracker_and_prevents_success(
     monkeypatch.setattr(save, "get_checkpoint_name", lambda *_args, **_kwargs: tmp_path / "iter_0000040")
     monkeypatch.setattr(save, "get_checkpoint_tracker_filename", lambda _path: tracker)
     monkeypatch.setattr(save, "maybe_msc", SimpleNamespace(open=Path.open))
-    _mock_registration(save, monkeypatch, Root())
+    _mock_registration(save, Root())
     monkeypatch.setattr(save, "print_rank_0", messages.append)
     monkeypatch.setattr(save.checkpoint, "wait_for_ckpt_finalize", fail_finalize)
     monkeypatch.setattr(save.checkpointing_module, "_async_delete_checkpoint_impl", lambda *args: deleted.append(args), raising=False)
 
     if async_save:
-        save.save_checkpoint(save_args)
+        save.save_checkpoint(save_args, writer=_writer_for(save))
         with pytest.raises(RuntimeError) as error:
             save.maybe_finalize_async_save(blocking=True)
         assert error.value.__cause__ is finalize_error
     else:
         with pytest.raises(RuntimeError) as error:
-            save.save_checkpoint(save_args)
+            save.save_checkpoint(save_args, writer=_writer_for(save))
         assert error.value.__cause__ is finalize_error
     assert tracker.read_text() == "30"
     assert previous_payload.read_text() == "last successful checkpoint"
@@ -859,13 +851,16 @@ def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913,
     root.globalRank = 0
     root.globalWorldSize = 1
     root.register_state_dict = lambda _state: events.append("register")
+    checkpoint_writer = _writer_for(save)
+    checkpoint_writer.root = root
     if initialized:
-        save._backend_contexts[root] = root, 123, count(20), ()
+        checkpoint_writer.schema = ()
+        checkpoint_writer.snapshot_id = 19
     public_save = save.save_state_dict_checkpoint
 
     def submit(state: dict, directory: Path, *, writer: object, **kwargs: object) -> object:
-        assert writer is save_args.writer
-        return public_save(state, directory, writer=root, **kwargs)
+        assert writer is checkpoint_writer
+        return public_save(state, directory, writer=writer, **kwargs)
 
     monkeypatch.setattr(save, "save_state_dict_checkpoint", submit)
     _record_tracker(save, monkeypatch, events, "tracker")
@@ -875,7 +870,7 @@ def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913,
         lambda _session, _iteration: events.append("wait_for_finalize"),
     )
 
-    save.save_checkpoint(save_args)
+    save.save_checkpoint(save_args, writer=_writer_for(save))
 
     expected_groups = {"tp_group": "tp", "pp_group": "pp", "dp_group": expected_dp_group}
     if supports_cp_group:
@@ -993,6 +988,30 @@ def writer(save: ModuleType, monkeypatch: pytest.MonkeyPatch) -> Generator[Simpl
     released.set()
 
 
+def test_checkpoint_writers_own_independent_registration_and_snapshot_state(
+    save: ModuleType,
+    writer: SimpleNamespace,
+    tmp_path: Path,
+) -> None:
+    first = _writer_for(save, _WriterNamespace())
+    second = _writer_for(save, _WriterNamespace())
+    assert first.root is writer.roots[0]
+    assert second.root is writer.roots[1]
+    assert first.schema is second.schema is None
+    assert first.snapshot_id == second.snapshot_id == 0
+    assert first.object_capacities == second.object_capacities == {}
+    assert first.object_capacities is not second.object_capacities
+
+    state = {"weight": ShardedTensor.from_rank_offsets("weight", torch.ones(4))}
+    _submit_state(save, state, tmp_path / "first", writer=first).result(timeout=5)
+    save.maybe_finalize_async_save(blocking=True)
+    assert first.schema == (state["weight"].without_data(),)
+    assert first.snapshot_id == 1
+    assert second.schema is None
+    assert second.snapshot_id == 0
+    assert second.root.states == []
+
+
 @pytest.mark.parametrize("async_save", [False, True])
 def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_api(
     save: ModuleType,
@@ -1034,7 +1053,7 @@ def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_ap
     _record_tracker(save, monkeypatch, events, "published")
     monkeypatch.setattr(save, "save_state_dict_checkpoint", save_state)
 
-    save.save_checkpoint(save_args)
+    save.save_checkpoint(save_args, writer=_writer_for(save))
 
     assert payload["num_floating_point_operations_so_far"] == save_args.num_floating_point_operations_so_far
     assert payload["content_metadata"] == {"version": 3}
@@ -1098,7 +1117,7 @@ def test_legacy_save_completes_omitted_runtime_state_after_loader_sidecar(
     monkeypatch.setattr(save, "save_state_dict_checkpoint", save_state)
     _record_tracker(save, monkeypatch, events, "published")
 
-    save.save_checkpoint(_save_args(save, 8, "model", None, None, 0, train_data_iterator="loader"))
+    save.save_checkpoint(_save_args(save, 8, "model", None, None, 0, train_data_iterator="loader"), writer=_writer_for(save))
 
     assert events == ["rng", "rerun", "generate", "loader", "forced rerun", "rng", "shared API", "published"]
     assert rerun_calls == [
@@ -1268,10 +1287,10 @@ def test_initialized_writers_keep_distinct_sessions_and_stable_blob_slots(
     assert [root.identity[0] for root in writer.roots] == [1000, 1001]
     blobs = [root.states[0]["rng_state"]._nvrx_serialized_blob for root in writer.roots]
     assert len(blobs[0]) > len(blobs[1])
-    for root, blob in zip(writer.roots, blobs):
+    for namespace, root, blob in zip(groups, writer.roots, blobs):
         value = root.states[0]["rng_state"]
         assert save.torch.load(io.BytesIO(blob), weights_only=False) == [value.data]
-        assert save._sharded_object_capacities[root][value.unique_key] == len(blob)
+        assert _writer_for(save, namespace).object_capacities[value.unique_key] == len(blob)
 
 
 @pytest.mark.parametrize("kwargs", [{}, {"writer": None}], ids=["omitted", "none"])
@@ -1402,7 +1421,7 @@ def test_shared_submit_rebinds_variable_common_blobs_without_rotating_root(
         weight = ShardedTensor.from_rank_offsets("weight", save.torch.ones(4) * index)
         target = tmp_path / f"save{index}"
         _submit_state(save, {"model": {"weight": weight}, "common": common}, target).result(timeout=30)
-        roots.append(save._backend_contexts[_writer_for(save)][0])
+        roots.append(_writer_for(save).root)
 
         loaded = {save._DCP_COMMON_STATE_KEY: io.BytesIO()}
         dcp.load(loaded, checkpoint_id=target)
@@ -1545,7 +1564,7 @@ def test_load_preserves_quantized_templates_without_registering_or_reading_train
     monkeypatch.setattr(save, "preserve_quantized_tensors", preserve)
     monkeypatch.setattr(save.checkpointing_module, "generate_state_dict", generate)
     monkeypatch.setattr(save, "get_args", forbidden)
-    monkeypatch.setattr(save, "initialize_checkpoint_writer", forbidden)
+    monkeypatch.setattr(save, "CheckpointWriter", forbidden)
     monkeypatch.setattr(save, "save_state_dict_checkpoint", forbidden)
     wrapped = save._wrap_load_checkpoint(load)
     if failure:
@@ -1555,7 +1574,7 @@ def test_load_preserves_quantized_templates_without_registering_or_reading_train
     else:
         assert wrapped() == (7, 50)
     assert save.checkpointing_module.generate_state_dict is generate
-    assert save._backend_contexts == {}
+    assert save._test_writers == {}
     assert events == ["checkpoint template"]
     assert active == []
 
@@ -1575,7 +1594,7 @@ def test_first_complete_save_registers_optimizer_created_after_load(
 
     assert save._wrap_load_checkpoint(load)() == (7, 50)
     assert events == []
-    assert save._backend_contexts == {}
+    assert save._test_writers == {}
     state["optimizer"] = {"exp_avg": ShardedTensor.from_rank_offsets("optimizer.exp_avg", torch.zeros(4))}
     _submit_state(save, state, tmp_path / "first-real-save").result(timeout=5)
     save.maybe_finalize_async_save(blocking=True)
@@ -1623,7 +1642,8 @@ def test_shared_save_uses_the_initialized_writer_identity_without_collectives(
     tmp_path: Path,
     rank: int,
 ) -> None:
-    root = save.checkpoint.model_state.create_root(12345, rank, 2, peers=["localhost"], ranks_per_peer=2)
+    checkpoint_writer = save.CheckpointWriter(12345, rank, 2, ordered_peers=peers.OrderedPeers(("localhost",), 2))
+    root = checkpoint_writer.root
     integrity = []
     monkeypatch.setattr(save.checkpoint_validation, "save_integrity_manifest", integrity.append, raising=False)
 
@@ -1633,7 +1653,7 @@ def test_shared_save_uses_the_initialized_writer_identity_without_collectives(
     for name in ("all_reduce", "broadcast_object_list", "all_gather_object", "barrier", "get_backend", "is_initialized"):
         monkeypatch.setattr(torch.distributed, name, forbidden)
     for index in range(2):
-        _submit_state(save, {}, tmp_path / str(index), writer=root, verify_integrity=True).result(timeout=5)
+        _submit_state(save, {}, tmp_path / str(index), writer=checkpoint_writer, verify_integrity=True).result(timeout=5)
     save.maybe_finalize_async_save(blocking=True)
     assert root.identity[:3] == (12345, rank, 2)
     assert (save._DCP_COMMON_STATE_KEY in root.states[0]) is (rank == 0)
@@ -1707,16 +1727,16 @@ def test_rng_blob_capacity_is_independent_for_each_initialized_writer(
     _submit_state(save, small, tmp_path / "small", writer=small_writer).result(timeout=5)
     _submit_state(save, large, tmp_path / "large", writer=large_writer).result(timeout=5)
     key = small["rng_state"].unique_key
-    small_capacity = save._sharded_object_capacities[small_writer][key]
-    large_capacity = save._sharded_object_capacities[large_writer][key]
+    small_capacity = small_writer.object_capacities[key]
+    large_capacity = large_writer.object_capacities[key]
     assert small_capacity < large_capacity
-    assert len(small_writer.states) == len(large_writer.states) == 1
+    assert len(small_writer.root.states) == len(large_writer.root.states) == 1
     save.maybe_finalize_async_save(blocking=True)
     with pytest.raises(RuntimeError, match="exceeding its registered"):
         _submit_state(save, state(20000), tmp_path / "small-rejected", writer=small_writer)
-    assert len(small_writer.states) == len(large_writer.states) == 1
-    assert save._sharded_object_capacities[small_writer][key] == small_capacity
-    assert save._sharded_object_capacities[large_writer][key] == large_capacity
+    assert len(small_writer.root.states) == len(large_writer.root.states) == 1
+    assert small_writer.object_capacities[key] == small_capacity
+    assert large_writer.object_capacities[key] == large_capacity
     _submit_state(save, state(0), tmp_path / "small-again", writer=small_writer).result(timeout=5)
     save.maybe_finalize_async_save(blocking=True)
-    assert [len(small_writer.states), len(large_writer.states)] == [2, 1]
+    assert [len(small_writer.root.states), len(large_writer.root.states)] == [2, 1]

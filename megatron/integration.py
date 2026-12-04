@@ -10,8 +10,11 @@ import runpy
 import sys
 from functools import wraps
 from pathlib import Path
+from random import SystemRandom
 from types import SimpleNamespace
 from typing import Any
+
+from ..peers import detect_peers_from_process_group, get_ordered_peers  # noqa: TID252
 
 SUPPORTED_MEGATRON_COMMIT = "16251ac1221f4814cd39350def05cefa3c36734a"
 
@@ -35,8 +38,8 @@ def _read_metadata_uncached(strategy: Any) -> None:
 
 def _install_load_wrapper() -> None:
     """Preserve quantized load templates and disable cached checkpoint metadata."""
-    from megatron.core import dist_checkpointing  # type: ignore[import-not-found]
-    from megatron.training import training as training_module  # type: ignore[import-not-found]
+    from megatron.core import dist_checkpointing
+    from megatron.training import training as training_module
 
     if getattr(dist_checkpointing, _NATIVE_LOAD_MARKER, False):
         return
@@ -57,8 +60,8 @@ def _install_load_wrapper() -> None:
 
 def _install_async_queue_bindings() -> None:
     """Bind Megatron's training-loop callbacks to native's rank-local queue."""
-    from megatron.training import initialize as initialize_module  # type: ignore[import-not-found]
-    from megatron.training import training as training_module  # type: ignore[import-not-found]
+    from megatron.training import initialize as initialize_module
+    from megatron.training import training as training_module
 
     if getattr(training_module, _NATIVE_ASYNC_MARKER, False):
         return
@@ -73,7 +76,7 @@ def _install_async_queue_bindings() -> None:
 
 def _install_save_timer_wrapper() -> None:
     """Disable Megatron's post-save collection for native checkpoint saves."""
-    from megatron.training import training as training_module  # type: ignore[import-not-found]
+    from megatron.training import training as training_module
 
     if getattr(training_module, _NATIVE_SAVE_TIME_MARKER, False):
         return
@@ -95,27 +98,38 @@ def _install_save_timer_wrapper() -> None:
 
 def _install_save_wrapper() -> None:
     """Route Megatron's public training save binding to the native writer."""
-    from megatron.training import training as training_module  # type: ignore[import-not-found]
+    from megatron.training import training as training_module
 
     if getattr(training_module, _NATIVE_SAVE_MARKER, False):
         return
 
+    from . import save as native_save
+
     original_save_checkpoint = training_module.save_checkpoint
     save_signature = inspect.signature(original_save_checkpoint)
+    writer: native_save.CheckpointWriter | None = None
 
     @wraps(original_save_checkpoint)
     def save_checkpoint(*args: Any, **kwargs: Any) -> Any:
         import torch.distributed as dist
-        from megatron.training.global_vars import get_args  # type: ignore[import-not-found]
 
-        from . import save as native_save
+        nonlocal writer
 
         call = save_signature.bind(*args, **kwargs)
         call.apply_defaults()
         values = call.arguments
+        if writer is None:
+            if not dist.is_initialized():
+                raise RuntimeError("native checkpoint writers require initialized distributed communication")
+            process_group = dist.group.WORLD
+            rank, world_size = process_group.rank(), process_group.size()
+            peers = get_ordered_peers(rank, world_size, process_group) or detect_peers_from_process_group(process_group)
+            session = [SystemRandom().randrange(1, (1 << 32) - 1) if rank == 0 else None]
+            if world_size > 1:
+                dist.broadcast_object_list(session, src=dist.get_global_rank(process_group, 0), group=process_group)
+            writer = native_save.CheckpointWriter(session[0], rank, world_size, ordered_peers=peers)
         return native_save.save_checkpoint(
             native_save.SaveCheckpointArgs(
-                writer=native_save.initialize_checkpoint_writer(dist.group.WORLD, checkpoint_root=get_args().save),
                 iteration=values["iteration"],
                 model=values["model"],
                 optimizer=values["optimizer"],
@@ -130,6 +144,7 @@ def _install_save_wrapper() -> None:
                 cp_group=values.get("cp_group"),
                 rng_state_key_prefix=values.get("rng_state_key_prefix", ""),
             ),
+            writer=writer,
         )
 
     training_module.save_checkpoint = save_checkpoint

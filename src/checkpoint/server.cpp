@@ -63,9 +63,7 @@ struct Server
     static constexpr uint16_t Port = cipc::Message::Port;
 
     public:
-    explicit Server(uint16_t index, QueueInitCallback callback LFTBND = nullptr, void* callbackData LFTBND = nullptr) :
-        _index(index), _queueInitCallback(callback), _queueInitCallbackData(callbackData)
-    {}
+    explicit Server(uint16_t index) : _index(index) {}
     ~Server() { Stop(); }
     CLASS_DELETE_COPY_AND_MOVE(Server);
 
@@ -137,11 +135,8 @@ struct Server
     boost::asio::awaitable<void> DoListen_(boost::asio::ip::tcp::acceptor& acceptor);
 
     private:
-    uint16_t          _index{};
-    std::mutex        _mutex;
-    std::mutex        _queueInitMutex;
-    QueueInitCallback _queueInitCallback{};
-    void*             _queueInitCallbackData{};
+    uint16_t   _index{};
+    std::mutex _mutex;
 
     std::atomic<bool>            _stopRequested{false};
     std::vector<cipc::MsgQueue*> _msgQueue;
@@ -227,8 +222,7 @@ void Server::InitializeShm_(RankTopology const& topo, Rank rank, uint64_t snapsh
     auto const queueIndex    = cipc::QueueIndex(localRank, topo.ranksPerPeer, queueCount);
     auto const producerCount = cipc::QueueProducerCount(queueIndex, topo.ranksPerPeer, queueCount);
 
-    std::scoped_lock initLock(_queueInitMutex);
-    std::unique_lock lock(_mutex);
+    std::scoped_lock lock(_mutex);
     if (_stopRequested) { throw std::runtime_error("Checkpoint service is stopping"); }
     if (_msgQueue.size() <= queueIndex) { _msgQueue.resize(static_cast<size_t>(queueIndex) + 1); }
     if (_msgQueue[queueIndex] != nullptr) { return; }
@@ -249,12 +243,8 @@ void Server::InitializeShm_(RankTopology const& topo, Rank rank, uint64_t snapsh
         slotCount = configuredSize != 0 ? cipc::ExplicitSizeDefaultSlotCount
                                         : cipc::MsgQueue::SlotCountForShmSize(queueSize, cipc::MsgQueue::DefaultSlotCount, producerCount);
     }
-    lock.unlock();
-    if (_queueInitCallback != nullptr) { _queueInitCallback(_queueInitCallbackData, queueIndex); }
     queueSize = cipc::MsgQueue::DetectShmSize(
         cipc::Message::RequestChannelName(_index, queueIndex), queueSize, cipc::MinShmSize / queueCount, slotCount);
-    lock.lock();
-    if (_stopRequested) { throw std::runtime_error("Checkpoint service is stopping"); }
 
     std::latch         queueReady{1};
     std::exception_ptr initFailure;
@@ -264,7 +254,6 @@ void Server::InitializeShm_(RankTopology const& topo, Rank rank, uint64_t snapsh
             SetThreadName(fmt::format("ncs:svrq:{}", queueIndex).c_str());
             BindThreadCpuToNumaNode(numaNode);
             auto msgQueue = cipc::MsgQueue::Create(cipc::Message::RequestChannelName(_index, queueIndex), queueSize, slotCount);
-            if (_queueInitCallback != nullptr) { _queueInitCallback(_queueInitCallbackData, queueIndex); }
             if (numaNode >= 0)
             {
                 auto region = msgQueue.GetShmDataRegion();
@@ -273,11 +262,7 @@ void Server::InitializeShm_(RankTopology const& topo, Rank rank, uint64_t snapsh
             }
             INFO("[{}] Checkpoint server started QueueSize={} Waiting for messages...", *this, queueSize);
             std::fflush(stderr);
-            {
-                std::scoped_lock publishLock(_mutex);
-                if (_stopRequested) { throw std::runtime_error("Checkpoint service is stopping"); }
-                _msgQueue[queueIndex] = &msgQueue;
-            }
+            _msgQueue[queueIndex] = &msgQueue;
             queueReady.count_down();
             [&]() noexcept {
                 while (true) try
@@ -306,7 +291,6 @@ void Server::InitializeShm_(RankTopology const& topo, Rank rank, uint64_t snapsh
             queueReady.count_down();
         }
     });
-    lock.unlock();
     queueReady.wait();
     if (initFailure) { std::rethrow_exception(initFailure); }
 }
@@ -1402,14 +1386,14 @@ static std::mutex                         ServerSingletonsMutex;    // NOLINT(cp
 SUPPRESS_WARNINGS_END
 
 // Starts this process's daemon for the index; throws when this process or another one already runs it.
-static void StartServer(uint16_t index, QueueInitCallback callback = nullptr, void* callbackData = nullptr)
+static void StartServer(uint16_t index)
 {
     std::scoped_lock lock(ServerSingletonsMutex);
     for (auto& server : ServerSingletons)
     {
         if (server && server->Index() == index) { throw cipc::ErrorAlreadyRunning(); }
     }
-    auto server = std::make_unique<Server>(index, callback, callbackData);
+    auto server = std::make_unique<Server>(index);
     server->Start();
     ServerSingletons.push_back(std::move(server));
 }
@@ -1431,7 +1415,7 @@ void WaitForAllServersToSpinDown()
     }
 }
 
-void EnsureInprocServer(uint16_t index, QueueInitCallback callback, void* callbackData)
+void EnsureInprocServer(uint16_t index)
 {
     struct InProcWaitForSpinDown    // NOLINT
     {
@@ -1444,7 +1428,7 @@ void EnsureInprocServer(uint16_t index, QueueInitCallback callback, void* callba
         if (TryConnectToCheckpointService(LocalSvrPeer, index)) { return; }
         try
         {
-            StartServer(index, callback, callbackData);
+            StartServer(index);
             INFO("Hosting the checkpoint server for peer index={} in process {}", index, SvcRef::CurrentPid());
             // First used once a daemon has started, so its exit-time wait precedes the teardown of what the daemon uses.
             SUPPRESS_WARNINGS_START

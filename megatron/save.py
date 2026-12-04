@@ -12,20 +12,19 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
-from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
-from megatron.core import mpu  # type: ignore[import-not-found]
-from megatron.core.dist_checkpointing import validation as checkpoint_validation  # type: ignore[import-not-found]
-from megatron.core.dist_checkpointing.dict_utils import nested_values  # type: ignore[import-not-found]
-from megatron.core.dist_checkpointing.state_dict_utils import save_preprocess  # type: ignore[import-not-found]
-from megatron.core.msc_utils import maybe_msc  # type: ignore[import-not-found]
-from megatron.core.rerun_state_machine import get_rerun_state_machine  # type: ignore[import-not-found]
-from megatron.core.utils import unwrap_model  # type: ignore[import-not-found]
-from megatron.training import checkpointing as checkpointing_module  # type: ignore[import-not-found]
-from megatron.training.checkpointing import (  # type: ignore[import-not-found]
+from megatron.core import mpu
+from megatron.core.dist_checkpointing import validation as checkpoint_validation
+from megatron.core.dist_checkpointing.dict_utils import nested_values
+from megatron.core.dist_checkpointing.state_dict_utils import save_preprocess
+from megatron.core.msc_utils import maybe_msc
+from megatron.core.rerun_state_machine import get_rerun_state_machine
+from megatron.core.utils import unwrap_model
+from megatron.training import checkpointing as checkpointing_module
+from megatron.training.checkpointing import (
     _build_sharded_state_dict_metadata,
     generate_state_dict,
     get_checkpoint_name,
@@ -33,18 +32,19 @@ from megatron.training.checkpointing import (  # type: ignore[import-not-found]
     get_rng_state,
     maybe_save_dataloader_state,
 )
-from megatron.training.global_vars import get_args  # type: ignore[import-not-found]
-from megatron.training.utils import print_rank_0  # type: ignore[import-not-found]
+from megatron.training.global_vars import get_args
+from megatron.training.utils import print_rank_0
 
 from .. import checkpoint  # noqa: TID252
 from ..ckpt_diag import diagnose_checkpoint_server_failure  # noqa: TID252
 from ..quantized_snapshot import preserve_quantized_tensors  # noqa: TID252
 from ..telemetry import assert_cuda_memory_unchanged, managed_span  # noqa: TID252
-from .context import initialize_checkpoint_writer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from contextlib import AbstractContextManager
+
+    from ..peers import OrderedPeers  # noqa: TID252
 
 _DCP_COMMON_STATE_KEY = "common_state/shard_0_1"
 _CONTENT_METADATA_KEY = "content_metadata"
@@ -53,8 +53,16 @@ _RNG_STATE_KEY = "rng_state"
 _SERIALIZED_SHARDED_OBJECT_ATTR = "_nvrx_serialized_blob"
 _COMMON_STATE_PADDING = 512
 _COMMON_STATE_ALIGNMENT = 1024
-_sharded_object_capacities: dict[object, dict[str, int]] = {}
-_backend_contexts: dict[object, tuple] = {}
+
+
+class CheckpointWriter:
+    """Own one fixed shard registration and its snapshot sequence."""
+
+    def __init__(self, session_id: int, rank: int, world_size: int, *, ordered_peers: OrderedPeers) -> None:
+        self.root = checkpoint.model_state.create_root(session_id, rank, world_size, **ordered_peers.checkpoint_args())
+        self.schema: tuple | None = None
+        self.snapshot_id = 0
+        self.object_capacities: dict[str, int] = {}
 
 
 @dataclass
@@ -66,7 +74,6 @@ class SaveCheckpointArgs:
     optimizer: object | None
     opt_param_scheduler: object | None
     num_floating_point_operations_so_far: int
-    writer: object
     train_data_iterator: object | None = None
     tp_group: object | None = None
     pp_group: object | None = None
@@ -150,7 +157,7 @@ def save_state_dict_checkpoint(  # noqa: C901, PLR0913
     state_dict: dict,
     checkpoint_dir: str | Path,
     *,
-    writer: object,
+    writer: CheckpointWriter,
     async_save: bool = False,
     content_metadata: dict | None = None,
     verify_integrity: bool = False,
@@ -162,39 +169,36 @@ def save_state_dict_checkpoint(  # noqa: C901, PLR0913
     maybe_finalize_async_save(blocking=True)
     if content_metadata is not None:
         state_dict = {**state_dict, _CONTENT_METADATA_KEY: content_metadata}
-    context = _backend_contexts.get(writer)
-    snapshots = count(1) if context is None else context[2]
-    snapshot_id = next(snapshots)
+    root = writer.root
+    snapshot_id = writer.snapshot_id + 1
     with preserve_quantized_tensors():
         sharded_part, common = save_preprocess(state_dict, validate_access_integrity=False)
-        capacities = _sharded_object_capacities.setdefault(writer, {})
         for key, value in sharded_part.items():
             if isinstance(key, str) and key.partition(".")[0] == _RNG_STATE_KEY:
-                _prepare_rng_sharded_object_blobs(value, capacities)
+                _prepare_rng_sharded_object_blobs(value, writer.object_capacities)
         captured = dict(sharded_part)
-        if writer.globalRank == 0:
+        if root.globalRank == 0:
             with _checkpoint_span("nvrx.checkpoint.register_state_dict.serialize_common_state", snapshot_id):
                 buffer = io.BytesIO()
                 torch.save([common], buffer)
                 captured[_DCP_COMMON_STATE_KEY] = buffer.getvalue()
     schema = tuple(value.without_data() for value in nested_values(captured) if hasattr(value, "without_data"))
-    if context is not None and schema != context[3]:
+    if writer.schema is not None and schema != writer.schema:
         raise RuntimeError("native checkpoint shard structure changed after its first complete save; initialize a new writer")
-    writer.register_state_dict(captured)
-    if context is None:
-        writer.finalize_registry()
-        writer.wait_for_async_completion()
-        context = writer, writer.session_id, snapshots, schema
-        _backend_contexts[writer] = context
-    root, session_id, *_ = context
+    root.register_state_dict(captured)
+    if writer.schema is None:
+        root.finalize_registry()
+        root.wait_for_async_completion()
+        writer.schema = schema
+    writer.snapshot_id = snapshot_id
     root.startedAt = time.time_ns()
     root.save_async(snapshot_id, checkpoint_dir)
     root.wait_for_async_completion()
     if _executor is None:
         _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="native-ckpt-finalize")
-    future = _executor.submit(checkpoint.wait_for_ckpt_finalize, session_id, snapshot_id)
+    future = _executor.submit(checkpoint.wait_for_ckpt_finalize, root.session_id, snapshot_id)
     _pending = request = _PendingSave(future)
-    if verify_integrity and writer.globalRank == 0:
+    if verify_integrity and root.globalRank == 0:
         request.add_finalize_fn(lambda: checkpoint_validation.save_integrity_manifest(checkpoint_dir))
     if async_save:
         return request
@@ -257,13 +261,13 @@ def _timestamp() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
-def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR0915
+def save_checkpoint(save_args: SaveCheckpointArgs, *, writer: CheckpointWriter) -> None:  # noqa: C901, PLR0915
     """Build and save Megatron's current training state through native checkpointing."""
     with _checkpoint_span("nvrx.checkpoint.save", save_args.iteration) as span:
         try:
             with assert_cuda_memory_unchanged(span):
                 iteration = save_args.iteration
-                rank = save_args.writer.globalRank
+                rank = writer.root.globalRank
                 with _checkpoint_span("nvrx.checkpoint.prepare", iteration):
                     with _checkpoint_span("nvrx.checkpoint.wait_previous", iteration):
                         wait_started_at = None
@@ -398,7 +402,7 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                             state_dict,
                             checkpoint_dir,
                             async_save=getattr(args, "async_save", False),
-                            writer=save_args.writer,
+                            writer=writer,
                         )
                     if request is None:
                         finalize_fn()
@@ -414,10 +418,10 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
 
 
 __all__ = [
+    "CheckpointWriter",
     "NativeAsyncCallsQueue",
     "SaveCheckpointArgs",
     "init_persistent_async_worker",
-    "initialize_checkpoint_writer",
     "maybe_finalize_async_save",
     "save_checkpoint",
     "save_state_dict_checkpoint",
