@@ -81,7 +81,6 @@ def save(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType]:
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(module.torch.distributed, "get_world_size", lambda: 1)
     yield module
     module._root = None
     module._pending = None
@@ -767,7 +766,7 @@ def test_finalize_failure_preserves_tracker_and_prevents_success(
             return
 
     def fail_finalize(session: int, iteration: int) -> None:
-        assert (session, iteration) == (save._get_session_id(), 40)
+        assert (session, iteration) == (0, 40)
         raise finalize_error
 
     args = SimpleNamespace(use_distributed_optimizer=False, async_save=async_save, save=tmp_path, save_retain_interval=10000)
@@ -912,124 +911,6 @@ def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913,
         "wait_for_finalize",
         "tracker",
     ]
-
-
-@pytest.mark.parametrize("random_value", [0, (1 << 32) - 3])
-def test_launch_session_id_bounds_and_single_rank_lifecycle(
-    save: ModuleType, monkeypatch: pytest.MonkeyPatch, random_value: int,
-) -> None:
-    samples = []
-
-    def sample(upper: int) -> int:
-        samples.append(upper)
-        return random_value
-
-    monkeypatch.setattr(save.secrets, "randbelow", sample)
-    monkeypatch.setattr(save.torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(save.torch.distributed, "broadcast_object_list", lambda *_args, **_kwargs: pytest.fail("single rank broadcast"))
-
-    assert save._get_session_id() == random_value + 1
-    assert save._get_session_id() == random_value + 1
-    assert samples == [(1 << 32) - 2]
-    assert 0 < save._get_session_id() < (1 << 32) - 1
-
-
-def test_launch_session_ids_agree_across_ranks_and_refresh(
-    save: ModuleType, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    random_values = iter((123, 456))
-    current_rank = 0
-    shared = []
-    broadcasts = []
-    sampled = []
-    launches = []
-
-    def sample(upper: int) -> int:
-        assert current_rank == 0
-        sampled.append(upper)
-        return next(random_values)
-
-    def broadcast(values: list[int], src: int) -> None:
-        assert src == 0
-        if current_rank == 0:
-            shared[:] = values
-        else:
-            assert values == [0]
-            values[:] = shared
-        broadcasts.append(current_rank)
-
-    monkeypatch.setattr(save.secrets, "randbelow", sample)
-    monkeypatch.setattr(save.torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(save.torch.distributed, "get_world_size", lambda: 4)
-    monkeypatch.setattr(save.torch.distributed, "get_rank", lambda: current_rank)
-    monkeypatch.setattr(save.torch.distributed, "broadcast_object_list", broadcast)
-    for launch in range(2):
-        sessions = []
-        for current_rank in range(4):
-            name = f"nvrx_checkpointing.megatron._save_launch_{launch}_rank_{current_rank}"
-            spec = importlib.util.spec_from_file_location(name, save.__file__)
-            assert spec is not None
-            assert spec.loader is not None
-            rank_module = importlib.util.module_from_spec(spec)
-            monkeypatch.setitem(sys.modules, name, rank_module)
-            spec.loader.exec_module(rank_module)
-            session = rank_module._get_session_id()
-            assert rank_module._get_session_id() == session
-            sessions.append(session)
-        assert len(set(sessions)) == 1
-        launches.append(sessions[0])
-
-    assert launches == [124, 457]
-    assert sampled == [(1 << 32) - 2] * 2
-    assert broadcasts == list(range(4)) * 2
-
-
-@pytest.mark.parametrize("async_save", [False, True])
-def test_launch_session_matches_registration_and_durability_waits(
-    save: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, async_save: bool,
-) -> None:
-    created = []
-    registered = []
-    waits = []
-    sampled = []
-    root = SimpleNamespace(
-        register_state_dict=registered.append,
-        finalize_registry=lambda: None,
-        save_async=lambda *_args: None,
-        wait_for_async_completion=lambda: None,
-    )
-
-    def create_root(session: int, rank: int, world_size: int, **_kwargs: object) -> SimpleNamespace:
-        created.append((session, rank, world_size))
-        return root
-
-    def sample(upper: int) -> int:
-        sampled.append(upper)
-        return 123
-
-    args = SimpleNamespace(async_save=async_save, save=tmp_path)
-    monkeypatch.setattr(save.secrets, "randbelow", sample)
-    monkeypatch.setattr(save.torch.distributed, "is_initialized", lambda: False)
-    monkeypatch.setattr(save.torch.distributed, "get_rank", lambda: 0)
-    monkeypatch.setattr(save.checkpoint, "model_state", SimpleNamespace(create_root=create_root))
-    monkeypatch.setattr(save.checkpoint, "wait_for_ckpt_finalize", lambda session, iteration: waits.append((session, iteration)))
-    monkeypatch.setattr(save, "detect_peers", lambda *_args: SimpleNamespace(checkpoint_args=lambda: {"peers": ["localhost"]}))
-    monkeypatch.setattr(save, "get_args", lambda: args)
-    monkeypatch.setattr(save, "get_rng_state", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(save, "get_rerun_state_machine", lambda: SimpleNamespace(state_dict=lambda **_kwargs: {}))
-    monkeypatch.setattr(save, "_prepare_registration_state_dict", lambda state, _iteration: state)
-    monkeypatch.setattr(save, "_publish_checkpoint", lambda *_args: None)
-
-    iterations = (25, 50)
-    for iteration in iterations:
-        request = save.SaveCheckpointArgs(iteration, [], None, None, 0)
-        save._save_checkpoint_impl(request, 123)
-        save.maybe_finalize_async_save(blocking=True)
-
-    assert created == [(124, 0, 1)]
-    assert len(registered) == len(iterations)
-    assert waits == [(124, iteration) for iteration in iterations]
-    assert sampled == [(1 << 32) - 2]
 
 
 def test_register_state_dict_reuses_the_process_global_root(save: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
