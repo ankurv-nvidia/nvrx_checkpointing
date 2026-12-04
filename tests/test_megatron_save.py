@@ -373,23 +373,28 @@ def test_retention_waits_for_successful_durable_completion(
 
 @pytest.mark.parametrize("async_save", [False, True])
 @pytest.mark.parametrize("initialized", [False, True])
-def test_save_callback_follows_synchronous_rank_publication(
+@pytest.mark.parametrize("has_callback", [False, True])
+def test_save_callback_follows_synchronous_rank_publication(  # noqa: PLR0913, PLR0917
     save: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     async_save: bool,
     initialized: bool,
+    has_callback: bool,
 ) -> None:
     events = []
     settings = SimpleNamespace(save=tmp_path, async_save=async_save)
-    save_args = save.SaveCheckpointArgs(2, [], None, None, 0, on_saved=lambda: events.append("callback"))
+    on_saved = (lambda: events.append("callback")) if has_callback else None
+    save_args = save.SaveCheckpointArgs(2, [], None, None, 0, on_saved=on_saved)
     monkeypatch.setattr(save, "_write_checkpoint_tracker", lambda *_: events.append("publication"))
     monkeypatch.setattr(save.torch.distributed, "is_initialized", lambda: initialized)
     monkeypatch.setattr(save.torch.distributed, "barrier", lambda: events.append("all ranks published"))
 
     save._publish_checkpoint(save_args, settings, tmp_path, None)
 
-    assert events == ["publication", *(["all ranks published"] if initialized and not async_save else []), "callback"]
+    assert events == [
+        "publication", *(["all ranks published"] if initialized and not async_save else []), *(["callback"] if has_callback else []),
+    ]
 
 
 def test_checkpoint_span_preserves_names_and_attributes(save: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:

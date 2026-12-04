@@ -441,9 +441,9 @@ def _publish_checkpoint(
         _write_train_state(train_state, Path(state_filename(settings.save, prefix="latest")))
     _write_checkpoint_tracker(settings, save_args.iteration)
     print_rank_0(f"  [{_timestamp()}] successfully saved checkpoint from iteration {save_args.iteration:7d} to {settings.save}")
+    if not settings.async_save and torch.distributed.is_initialized():
+        torch.distributed.barrier()
     if save_args.on_saved is not None:
-        if not settings.async_save and torch.distributed.is_initialized():
-            torch.distributed.barrier()
         save_args.on_saved()
 
 
