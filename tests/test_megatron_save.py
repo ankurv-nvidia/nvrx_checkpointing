@@ -38,8 +38,7 @@ def _module(name: str, **attributes: object) -> ModuleType:
 
 @pytest.fixture
 def save(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType]:
-    monkeypatch.setattr(peers, "_configured_peers", {})
-    monkeypatch.setattr(peers, "_resolved_peers", {})
+    monkeypatch.delattr(peers.detect_peers, "peers", raising=False)
 
     state_dict_utils = _module("megatron.core.dist_checkpointing.state_dict_utils", save_preprocess=lambda state, **_kwargs: (state, {}))
     msc_utils = _module("megatron.core.msc_utils", maybe_msc=SimpleNamespace(open=open))

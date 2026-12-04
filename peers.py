@@ -325,7 +325,7 @@ def detect_environment_peers() -> tuple[OrderedPeers, int, int] | None:
 
 
 def detect_peers_from_process_group() -> tuple[OrderedPeers, int, int] | None:
-    """Gather and configure contiguous, equally sized world-rank hosts."""
+    """Gather contiguous, equally sized world-rank hosts."""
     if importlib.util.find_spec("torch.distributed") is None:
         return None
     import torch.distributed  # noqa: PLC0415
@@ -351,7 +351,7 @@ def detect_peers_from_process_group() -> tuple[OrderedPeers, int, int] | None:
 
 
 def detect_peers() -> tuple[OrderedPeers, int, int]:
-    """Resolve the ordered checkpoint peers without distributed communication."""
+    """Resolve and cache checkpoint peers from configuration, launch metadata, or world ranks."""
     result = getattr(detect_peers, "peers", None) or detect_environment_peers() or detect_peers_from_process_group()
     if result is not None:
         detect_peers.peers = result  # pyright: ignore[reportFunctionMemberAccess]
@@ -360,5 +360,5 @@ def detect_peers() -> tuple[OrderedPeers, int, int]:
 
 
 def set_ordered_peers(ordered_peers: OrderedPeers, rank: int, world_size: int) -> None:
-    """Set the ordered peers for the current process group."""
+    """Set the checkpoint peers and rank identity for this process."""
     detect_peers.peers = (ordered_peers, rank, world_size)  # pyright: ignore[reportFunctionMemberAccess]
