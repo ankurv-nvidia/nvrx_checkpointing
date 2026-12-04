@@ -51,7 +51,7 @@ function clone_megatron {
 # Checks out the pinned Megatron-LM commit in the given directory and prints its path.
 function megatron_root {
     set +x
-    COMMIT_HASH=${MEGATRON_COMMIT:-16251ac1221f4814cd39350def05cefa3c36734a}
+    COMMIT_HASH=${MEGATRON_COMMIT:-079f1d4add961c17411f784c8e5cdc4e8c66f641}
     MEGATRON_REPO_URL=${MEGATRON_REPO_URL:-https://github.com/NVIDIA/Megatron-LM.git}
     echo "MEGATRON_REPO_URL=${MEGATRON_REPO_URL}" >&2
     MEGATRON_ROOT=${1:-${MEGATRON_ROOT:-${REPO_ROOT}/../nvrx-megatron-lm}}
@@ -359,7 +359,16 @@ function megatron {
     export UV_CONSTRAINT=$(mktemp)
     python -c 'import importlib.metadata as m; print("numpy==" + m.version("numpy"))' 2>/dev/null > "${UV_CONSTRAINT}" || true
     printf '%s\n' 'tilelang==0.1.15' 'apache-tvm-ffi==0.1.12' 'flash-linear-attention==0.5.2' 'fla-core==0.5.2' >> "${UV_CONSTRAINT}"
-    uv pip install "nvidia-cudnn-frontend[cutedsl]==1.32.0"
+    local megatron_fa4 frontend_requirement nvshmem_requirement
+    megatron_fa4=$(python -c 'import sys, tomllib; extras = tomllib.load(open(sys.argv[1], "rb"))["project"]["optional-dependencies"]; print(next((r for r in extras["dev"] if r.startswith("flash-attn-4[")), ""))' \
+        "${MEGATRON_ROOT}/pyproject.toml")
+    frontend_requirement='nvidia-cudnn-frontend[cutedsl]==1.32.0'
+    nvshmem_requirement='nvidia-nvshmem-cu13==3.8.0'
+    if [[ -n "${megatron_fa4}" ]]; then
+        frontend_requirement='nvidia-cudnn-frontend[cutedsl]==1.33.0'
+        printf '%s\n' 'nvidia-cutlass-dsl==4.8.1' 'quack-kernels==0.6.5' >> "${UV_CONSTRAINT}"
+    fi
+    uv pip install "${frontend_requirement}"
     # uv pip does not read pyproject dependency overrides, so Megatron's list is passed explicitly.
     UV_OVERRIDES=$(mktemp)
     python - "${MEGATRON_ROOT}/pyproject.toml" > "${UV_OVERRIDES}" <<'PY'
@@ -367,7 +376,7 @@ import re
 import sys
 import tomllib
 
-replaced = {"transformer-engine", "nvidia-cudnn-frontend", "tilelang", "apache-tvm-ffi", "flash-linear-attention", "fla-core"}
+replaced = {"transformer-engine", "nvidia-cudnn-frontend", "tilelang", "apache-tvm-ffi", "flash-linear-attention", "fla-core", "nvidia-nvshmem-cu13"}
 with open(sys.argv[1], "rb") as stream:
     requirements = tomllib.load(stream)["tool"]["uv"].get("override-dependencies", [])
 for requirement in requirements:
@@ -380,10 +389,12 @@ PY
     else
         printf '%s\n' 'transformer-engine==2.21.0' >> "${UV_OVERRIDES}"
     fi
-    printf '%s\n' "nvidia-cudnn-frontend[cutedsl]==1.32.0" >> "${UV_OVERRIDES}"
+    printf '%s\n' "${frontend_requirement}" "${nvshmem_requirement}" >> "${UV_OVERRIDES}"
     printf '%s\n' 'tilelang==0.1.15' 'apache-tvm-ffi==0.1.12' 'flash-linear-attention==0.5.2' 'fla-core==0.5.2' >> "${UV_OVERRIDES}"
-    # A base image's quack-kernels stays in use; its FlashAttention-4 needs that release.
-    python -c 'import importlib.metadata as m; m.version("quack-kernels")' 2>/dev/null && echo "quack-kernels; sys_platform == 'never'" >> "${UV_OVERRIDES}"
+    # The base FlashAttention-4 requires the image's quack-kernels release.
+    if [[ -z "${megatron_fa4}" ]] && python -c 'import importlib.metadata as m; m.version("quack-kernels")' 2>/dev/null; then
+        echo "quack-kernels; sys_platform == 'never'" >> "${UV_OVERRIDES}"
+    fi
     cat "${UV_OVERRIDES}"
 
     # The base's torch requires C++20, so Mamba, causal-conv1d and a missing flash-attn are built from source with it.
@@ -405,6 +416,29 @@ PY
     # Megatron-LM builds without isolation, so a base without pybind11 first gets its declared build requirements.
     python -c 'import pybind11' 2>/dev/null || uv pip install -r <(python -c 'import sys, tomllib; print("\n".join(tomllib.load(open(sys.argv[1], "rb"))["build-system"]["requires"]))' "${MEGATRON_ROOT}/pyproject.toml")
     uv pip install --no-build-isolation --override "${UV_OVERRIDES}" -e "${MEGATRON_ROOT}[training,dev,otel,te,ssm]"
+    if [[ -n "${megatron_fa4}" ]]; then
+        # FlashAttention-2 owns the package namespace shared with the FlashAttention-4 wheel.
+        python - <<'PY'
+from importlib.metadata import distribution
+from importlib.util import find_spec
+from pathlib import Path
+
+fa4_module = Path(distribution("flash-attn-4").locate_file("flash_attn/cute/__init__.py"))
+fa4_root = fa4_module.parent.parent
+fa2_spec = find_spec("flash_attn")
+if fa2_spec is not None and fa2_spec.origin is not None:
+    fa2_root = Path(fa2_spec.origin).parent
+    if fa2_root.resolve() != fa4_root.resolve():
+        for entry in fa2_root.iterdir():
+            target = fa4_root / entry.name
+            if entry.name not in {"cute", "__pycache__"} and not target.exists() and not target.is_symlink():
+                target.symlink_to(entry)
+
+import flash_attn.cute
+
+assert Path(flash_attn.cute.__file__).resolve() == fa4_module.resolve(), "FlashAttention-4 import does not match its installed wheel"
+PY
+    fi
     FLA_PACKAGE_ROOT=$(python -c 'from importlib.metadata import distribution; d = distribution("fla-core"); assert d.version == "0.5.2", f"Unsupported fla-core version: {d.version}"; print(d.locate_file(""))')
     if patch --batch --fuzz=0 --forward --dry-run -p1 -d "${FLA_PACKAGE_ROOT}" < "${SCRIPT_DIR}/fla-triton.patch"; then
         patch --batch --fuzz=0 --forward -p1 -d "${FLA_PACKAGE_ROOT}" < "${SCRIPT_DIR}/fla-triton.patch"
@@ -426,7 +460,7 @@ PY
     export RDMA_CORE_HOME=/opt/rdma-core/build
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64/:${LD_LIBRARY_PATH:-}"
 
-    uv pip install nvidia-nvshmem-cu13==3.8.0
+    uv pip install "${nvshmem_requirement}"
     NVSHMEM_LIB_DIR=$(python -c 'from pathlib import Path; import nvidia.nvshmem; print(Path(next(iter(nvidia.nvshmem.__path__))) / "lib")')
     pushd "${NVSHMEM_LIB_DIR}"
         ln -sf libnvshmem_host.so.3 libnvshmem_host.so

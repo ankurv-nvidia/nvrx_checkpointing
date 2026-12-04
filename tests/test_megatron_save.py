@@ -9,6 +9,7 @@ import sys
 import threading
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
@@ -548,6 +549,138 @@ def test_async_finalize_publishes_inside_its_iteration_span(
     save.maybe_finalize_async_save(blocking=True)
 
     assert events == ["enter nvrx.checkpoint.finalize 40 40", "publish 40", "exit nvrx.checkpoint.finalize"]
+
+
+@pytest.mark.parametrize("async_save", [False, True])
+def test_main_save_publishes_training_state_after_durability(
+    save: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    async_save: bool,
+) -> None:
+    initial_iteration = 35
+    saved_iteration = 40
+
+    @dataclass
+    class TrainState:
+        iteration: int = initial_iteration
+        consumed_train_samples: int = 216
+        skipped_train_samples: int = 8
+        consumed_valid_samples: int = 12
+        num_floating_point_operations_so_far: int = 20
+        release: bool = True
+
+        def state_dict(self) -> dict:
+            return {
+                "step": save.torch.tensor(self.iteration),
+                "consumed_train_samples": save.torch.tensor(self.consumed_train_samples),
+                "skipped_train_samples": save.torch.tensor(self.skipped_train_samples),
+                "consumed_valid_samples": save.torch.tensor(self.consumed_valid_samples),
+                "floating_point_operations_so_far": save.torch.tensor(self.num_floating_point_operations_so_far),
+                "release": save.torch.tensor(self.release),
+            }
+
+    output_directory = tmp_path / "override"
+    checkpoint_dir = output_directory / "iter_0000040"
+    checkpoint_dir.mkdir(parents=True)
+    train_state_file = checkpoint_dir / "train_state.pt"
+    latest_train_state = output_directory / "latest_train_state.pt"
+    tracker = output_directory / "latest_checkpointed_iteration.txt"
+    state = TrainState()
+    config = SimpleNamespace(
+        checkpoint=SimpleNamespace(save=tmp_path, verify_integrity=True, async_save=async_save, save_retain_interval=None),
+        logger=SimpleNamespace(log_progress=False),
+    )
+    events = []
+
+    def metadata(*, dp_cp_group: object, ckpt_format: str) -> dict:
+        assert dp_cp_group == "dp-cp"
+        assert ckpt_format == "torch_dist"
+        return {"dp_cp_group": dp_cp_group}
+
+    def generate(*_args: object, **kwargs: object) -> dict:
+        assert kwargs["ckpt_format"] == "torch_dist"
+        assert kwargs["save"] == str(output_directory)
+        assert kwargs["verify_integrity"] is False
+        return {}
+
+    def durable(_session: int, iteration: int) -> None:
+        assert iteration == saved_iteration
+        assert not train_state_file.exists()
+        assert not latest_train_state.exists()
+        events.append("durable")
+
+    def callback() -> None:
+        assert tracker.read_text() == "40"
+        assert train_state_file.read_bytes() == latest_train_state.read_bytes()
+        recovery = save.torch.load(latest_train_state, weights_only=True)
+        assert {key: tensor.item() for key, tensor in recovery.items()} == {
+            "step": 40,
+            "consumed_train_samples": 216,
+            "skipped_train_samples": 8,
+            "consumed_valid_samples": 12,
+            "floating_point_operations_so_far": 50,
+            "release": False,
+        }
+        events.append("callback")
+
+    monkeypatch.setattr(save, "_USES_CHECKPOINT_CONFIG", True)
+    monkeypatch.setattr(save.global_vars, "get_run_config", lambda: config, raising=False)
+    monkeypatch.setattr(save.global_vars, "get_train_state", lambda: state, raising=False)
+    monkeypatch.setattr(save, "_build_sharded_state_dict_metadata", metadata)
+    monkeypatch.setattr(save, "generate_state_dict", generate)
+    monkeypatch.setattr(save, "get_rerun_state_machine", lambda: SimpleNamespace(state_dict=lambda **_kwargs: {}))
+    monkeypatch.setattr(save, "get_checkpoint_name", lambda folder, *_args, **_kwargs: Path(folder) / checkpoint_dir.name)
+    monkeypatch.setattr(save, "get_checkpoint_tracker_filename", lambda folder: Path(folder) / tracker.name)
+    monkeypatch.setattr(
+        save.checkpointing_module,
+        "get_checkpoint_train_state_filename",
+        lambda directory, prefix=None: Path(directory) / (latest_train_state.name if prefix else train_state_file.name),
+        raising=False,
+    )
+    root = SimpleNamespace(finalize_registry=lambda: None, save_async=lambda *_args: None, wait_for_async_completion=lambda: None)
+    monkeypatch.setattr(save, "register_state_dict", lambda *_args: root)
+    monkeypatch.setattr(save.checkpoint, "wait_for_ckpt_finalize", durable)
+    monkeypatch.setattr(save.torch.distributed, "get_rank", lambda: 0)
+    request = save.SaveCheckpointArgs(
+        saved_iteration, object(), None, None, 50, dp_cp_group="dp-cp",
+        output_directory=str(output_directory), verify_integrity=False, on_saved=callback,
+    )
+
+    save._save_checkpoint_impl(request, 123)
+    assert state.iteration == initial_iteration
+    if async_save:
+        assert not latest_train_state.exists()
+        state.consumed_train_samples += 32
+        save.maybe_finalize_async_save(blocking=True)
+    assert events == ["durable", "callback"]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_main_load_disables_both_metadata_cache_paths(save: ModuleType, monkeypatch: pytest.MonkeyPatch, fails: bool) -> None:
+    namespace = SimpleNamespace(ckpt_assume_constant_structure=True)
+    settings = SimpleNamespace(ckpt_assume_constant_structure=True)
+    monkeypatch.setattr(save, "_USES_CHECKPOINT_CONFIG", True)
+    monkeypatch.setattr(save, "get_args", lambda: namespace)
+    monkeypatch.setattr(save.global_vars, "get_run_config", lambda: SimpleNamespace(checkpoint=settings), raising=False)
+    original_generate = save.checkpointing_module.generate_state_dict
+
+    def load_checkpoint() -> tuple[int, int]:
+        assert not namespace.ckpt_assume_constant_structure
+        assert not settings.ckpt_assume_constant_structure
+        if fails:
+            raise ValueError("load failed")
+        return 0, 0
+
+    load = save._wrap_load_checkpoint(load_checkpoint)
+    if fails:
+        with pytest.raises(ValueError, match="load failed"):
+            load()
+    else:
+        assert load() == (0, 0)
+    assert namespace.ckpt_assume_constant_structure
+    assert settings.ckpt_assume_constant_structure
+    assert save.checkpointing_module.generate_state_dict is original_generate
 
 
 @pytest.mark.parametrize("async_save", [False, True])

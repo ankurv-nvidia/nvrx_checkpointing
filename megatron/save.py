@@ -10,19 +10,23 @@ import threading
 import time
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import torch
+
 from megatron.core import mpu  # type: ignore[import-not-found]
 from megatron.core.dist_checkpointing.state_dict_utils import save_preprocess  # type: ignore[import-not-found]
 from megatron.core.msc_utils import maybe_msc  # type: ignore[import-not-found]
 from megatron.core.rerun_state_machine import get_rerun_state_machine  # type: ignore[import-not-found]
 from megatron.core.utils import unwrap_model  # type: ignore[import-not-found]
 from megatron.training import checkpointing as checkpointing_module  # type: ignore[import-not-found]
+from megatron.training import global_vars  # type: ignore[import-not-found]
 from megatron.training.checkpointing import (  # type: ignore[import-not-found]
     _build_sharded_state_dict_metadata,
     generate_state_dict,
@@ -51,6 +55,7 @@ _RNG_STATE_KEY = "rng_state"
 _SERIALIZED_SHARDED_OBJECT_ATTR = "_nvrx_serialized_blob"
 _COMMON_STATE_PADDING = 512
 _COMMON_STATE_ALIGNMENT = 1024
+_USES_CHECKPOINT_CONFIG = "ckpt_format" in inspect.signature(_build_sharded_state_dict_metadata).parameters
 _root = None
 _sharded_object_capacities: dict[str, int] = {}
 
@@ -72,6 +77,9 @@ class SaveCheckpointArgs:
     dp_gtp_remat_group: object | None = None
     cp_group: object | None = None
     rng_state_key_prefix: str = ""
+    output_directory: str | None = None
+    verify_integrity: bool | None = None
+    on_saved: Callable[[], None] | None = None
 
 
 @dataclass
@@ -98,6 +106,12 @@ class _SingletonProcessGroup:
 _SINGLETON_PROCESS_GROUP = _SingletonProcessGroup()
 
 
+def _checkpoint_metadata(args: object, dp_cp_group: object | None) -> dict:
+    if _USES_CHECKPOINT_CONFIG:
+        return _build_sharded_state_dict_metadata(dp_cp_group=dp_cp_group, ckpt_format="torch_dist")
+    return _build_sharded_state_dict_metadata(args, dp_cp_group=dp_cp_group)
+
+
 def _wrap_load_checkpoint(load_checkpoint: Callable) -> Callable:
     """Expose Megatron's role-specific groups while its DCP load is running."""
 
@@ -110,10 +124,13 @@ def _wrap_load_checkpoint(load_checkpoint: Callable) -> Callable:
         call = load_signature.bind(*args, **kwargs)
         call.apply_defaults()
         values = call.arguments
-        _LOAD_CONTEXT = {name: values.get(name) for name in ("tp_group", "pp_group", "dp_cp_group", "dp_group", "rng_state_key_prefix")}
         training_args = get_args()
         original_generate_state_dict = checkpointing_module.generate_state_dict
         checkpoint_loaded = False
+        cache_settings = []
+        if _USES_CHECKPOINT_CONFIG:
+            settings = global_vars.get_run_config().checkpoint
+            cache_settings = [(obj, obj.ckpt_assume_constant_structure) for obj in (training_args, settings)]
 
         @wraps(original_generate_state_dict)
         def generate_quantized_state_dict(*generate_args, **generate_kwargs):  # noqa: ANN002, ANN003, ANN202
@@ -122,19 +139,24 @@ def _wrap_load_checkpoint(load_checkpoint: Callable) -> Callable:
             with preserve_quantized_tensors():
                 return original_generate_state_dict(*generate_args, **generate_kwargs)
 
-        checkpointing_module.generate_state_dict = generate_quantized_state_dict
+        _LOAD_CONTEXT = {name: values.get(name) for name in ("tp_group", "pp_group", "dp_cp_group", "dp_group", "rng_state_key_prefix")}
         try:
             try:
+                for obj, _ in cache_settings:
+                    obj.ckpt_assume_constant_structure = False
+                checkpointing_module.generate_state_dict = generate_quantized_state_dict
                 result = load_checkpoint(*args, **kwargs)
             finally:
                 checkpointing_module.generate_state_dict = original_generate_state_dict
+                for obj, value in cache_settings:
+                    obj.ckpt_assume_constant_structure = value
 
             # Without a loaded checkpoint the optimizer has no state yet, so the first save registers the state dict.
             if not checkpoint_loaded:
                 return result
 
             iteration, num_floating_point_operations_so_far = result
-            metadata = _build_sharded_state_dict_metadata(training_args, dp_cp_group=values.get("dp_cp_group"))
+            metadata = _checkpoint_metadata(training_args, values.get("dp_cp_group"))
             with preserve_quantized_tensors():
                 state_dict = generate_state_dict(
                     training_args,
@@ -369,6 +391,61 @@ def _save_dataloader_state(save_args: SaveCheckpointArgs, args: object) -> None:
     )
 
 
+def _checkpoint_settings(args: object, save_args: SaveCheckpointArgs) -> object:
+    if not _USES_CHECKPOINT_CONFIG:
+        return args
+    config = global_vars.get_run_config()
+    settings = config.checkpoint
+    verify_integrity = settings.verify_integrity if save_args.verify_integrity is None else save_args.verify_integrity
+    if verify_integrity:
+        raise NotImplementedError("native checkpointing does not write Megatron checkpoint file hashes")
+    return SimpleNamespace(
+        save=settings.save if save_args.output_directory is None else save_args.output_directory,
+        async_save=settings.async_save,
+        save_retain_interval=settings.save_retain_interval,
+        log_progress=config.logger.log_progress,
+    )
+
+
+def _write_train_state(contents: dict, path: Path) -> None:
+    """Publish one complete TrainState file."""
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            torch.save(contents, stream)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _capture_train_state(save_args: SaveCheckpointArgs) -> dict | None:
+    if not _USES_CHECKPOINT_CONFIG or (state := global_vars.get_train_state()) is None:
+        return None
+    return replace(
+        state,
+        iteration=save_args.iteration,
+        num_floating_point_operations_so_far=save_args.num_floating_point_operations_so_far,
+        release=False,
+    ).state_dict()
+
+
+def _publish_checkpoint(
+    save_args: SaveCheckpointArgs,
+    settings: object,
+    checkpoint_dir: Path,
+    train_state: dict | None,
+) -> None:
+    if train_state is not None:
+        state_filename = checkpointing_module.get_checkpoint_train_state_filename
+        _write_train_state(train_state, Path(state_filename(str(checkpoint_dir))))
+        _write_train_state(train_state, Path(state_filename(settings.save, prefix="latest")))
+    _write_checkpoint_tracker(settings, save_args.iteration)
+    print_rank_0(f"  [{_timestamp()}] successfully saved checkpoint from iteration {save_args.iteration:7d} to {settings.save}")
+    if save_args.on_saved is not None:
+        save_args.on_saved()
+
+
 def save_checkpoint(save_args: SaveCheckpointArgs) -> None:
     """Save through native checkpointing and diagnose server failures."""
     started_at_ns = time.time_ns()
@@ -389,8 +466,8 @@ def _save_checkpoint_impl(save_args: SaveCheckpointArgs, started_at_ns: int) -> 
     rescans the complete dictionary and refreshes the registered values and tensor pointers.
 
     Dataloader state is written as Megatron's per-iteration sidecar file. Retention
-    follows publication of the durable checkpoint. Logging hooks, fault tolerance,
-    and ModelOpt state are outside this provider's state contract.
+    follows publication of the durable checkpoint. Fault tolerance and ModelOpt
+    state are outside this provider's state contract.
     """
     global _pending  # noqa: PLW0603
     iteration = save_args.iteration
@@ -412,8 +489,9 @@ def _save_checkpoint_impl(save_args: SaveCheckpointArgs, started_at_ns: int) -> 
 
         with _checkpoint_span("megatron.checkpoint.save.state_dict", iteration):
             args = get_args()
-            metadata = _build_sharded_state_dict_metadata(args, dp_cp_group=save_args.dp_cp_group)
-            if args.use_distributed_optimizer:
+            settings = _checkpoint_settings(args, save_args)
+            metadata = _checkpoint_metadata(args, save_args.dp_cp_group)
+            if "distrib_optim_sharding_type" in metadata:
                 print_rank_0(
                     f"Storing distributed optimizer sharded state of type {metadata['distrib_optim_sharding_type']}",
                 )
@@ -429,6 +507,7 @@ def _save_checkpoint_impl(save_args: SaveCheckpointArgs, started_at_ns: int) -> 
                 data_iterator=save_args.train_data_iterator,
                 ckpt_format="torch_dist",
             )
+            save_policy = {"ckpt_format": "torch_dist", "save": settings.save, "verify_integrity": False} if _USES_CHECKPOINT_CONFIG else {}
             with preserve_quantized_tensors():
                 state_dict = generate_state_dict(
                     args,
@@ -440,16 +519,19 @@ def _save_checkpoint_impl(save_args: SaveCheckpointArgs, started_at_ns: int) -> 
                     optim_sd_kwargs={"metadata": metadata},
                     model_sd_kwargs={"metadata": metadata},
                     rerun_state=rerun_state,
+                    **save_policy,
                 )
             state_dict["num_floating_point_operations_so_far"] = save_args.num_floating_point_operations_so_far
+            train_state_dict = None
             if torch.distributed.get_rank() == 0:
                 state_dict[_CONTENT_METADATA_KEY] = {key: value for key, value in metadata.items() if key != "dp_cp_group"}
+                train_state_dict = _capture_train_state(save_args)
 
             # Native checkpoints always use the torch_dist format.
             print_rank_0(
-                f"[{_timestamp()}] saving checkpoint at iteration {iteration:7d} to {args.save} in torch_dist format",
+                f"[{_timestamp()}] saving checkpoint at iteration {iteration:7d} to {settings.save} in torch_dist format",
             )
-            checkpoint_dir = Path(get_checkpoint_name(args.save, iteration, return_base_dir=True))
+            checkpoint_dir = Path(get_checkpoint_name(settings.save, iteration, return_base_dir=True))
 
     with _checkpoint_span("megatron.checkpoint.save.io_write", iteration):
         # Loader state lands before snapshot submission, so the tracker never names an iteration without it.
@@ -464,24 +546,18 @@ def _save_checkpoint_impl(save_args: SaveCheckpointArgs, started_at_ns: int) -> 
             root.startedAt = started_at_ns
             root.save_async(iteration, checkpoint_dir)
 
-        if not getattr(args, "async_save", False):
+        if not getattr(settings, "async_save", False):
             # A deferred client send must run before the blocking server wait.
             with _checkpoint_span("nvrx.checkpoint.cpp.wait_for_async_completion", iteration):
                 root.wait_for_async_completion()
             with _checkpoint_span("nvrx.checkpoint.enqueue_finalize", iteration):
                 checkpoint.wait_for_ckpt_finalize(_SESSION_ID, iteration)
-                _write_checkpoint_tracker(args, iteration)
-                print_rank_0(
-                    f"  [{_timestamp()}] successfully saved checkpoint from iteration {iteration:7d} to {args.save}",
-                )
+                _publish_checkpoint(save_args, settings, checkpoint_dir, train_state_dict)
         else:
 
             def finalize_fn() -> None:
                 with _checkpoint_span("nvrx.checkpoint.finalize", iteration):
-                    _write_checkpoint_tracker(args, iteration)
-                    print_rank_0(
-                        f"  [{_timestamp()}] successfully saved checkpoint from iteration {iteration:7d} to {args.save}",
-                    )
+                    _publish_checkpoint(save_args, settings, checkpoint_dir, train_state_dict)
 
             with _checkpoint_span("nvrx.checkpoint.cpp.wait_for_async_completion", iteration):
                 root.wait_for_async_completion()
@@ -489,7 +565,7 @@ def _save_checkpoint_impl(save_args: SaveCheckpointArgs, started_at_ns: int) -> 
                 future = _get_executor().submit(checkpoint.wait_for_ckpt_finalize, _SESSION_ID, iteration)
                 _pending = _PendingSave(future, finalize_fn)
                 print_rank_0(
-                    f"  [{_timestamp()}] scheduled an async checkpoint save at iteration {iteration:7d} to {args.save}",
+                    f"  [{_timestamp()}] scheduled an async checkpoint save at iteration {iteration:7d} to {settings.save}",
                 )
 
 

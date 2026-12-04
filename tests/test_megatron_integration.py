@@ -248,6 +248,12 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
         expt_dp_group: Any = None,
         rng_state_key_prefix: str = "",
         cp_group: Any = None,
+        on_saved: Any = None,
+        *,
+        save: str | None = None,
+        ckpt_format: str | None = None,
+        verify_integrity: bool | None = None,
+        adapter_key_filter: Any = None,
     ) -> str:
         return "reference"
 
@@ -384,7 +390,26 @@ def test_training_save_forwards_constructed_groups(monkeypatch: pytest.MonkeyPat
         "dp_gtp_remat_group": "dp-gtp-remat",
         "cp_group": "cp",
         "rng_state_key_prefix": "grid.",
+        "output_directory": None,
+        "verify_integrity": None,
+        "on_saved": None,
     }
+
+
+def test_training_save_forwards_main_checkpoint_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, calls = _load_integration(monkeypatch)
+
+    def after_save() -> None:
+        pytest.fail("the callback runs in the native finalizer")
+
+    calls.training_module.save_checkpoint(
+        10, "model", "optimizer", "scheduler", 123, save="/other", ckpt_format="torch_dist", verify_integrity=False, on_saved=after_save,
+    )
+
+    (save_args,), _ = calls.native_saves[0]
+    assert save_args.output_directory == "/other"
+    assert save_args.verify_integrity is False
+    assert save_args.on_saved is after_save
 
 
 def test_train_does_not_register_state_without_a_load(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -471,7 +496,15 @@ def test_native_load_forwards_the_caller_arguments_unchanged(monkeypatch: pytest
 def test_native_load_reads_metadata_without_the_extension_cache(monkeypatch: pytest.MonkeyPatch, as_keyword: bool) -> None:
     _, calls = _load_integration(monkeypatch)
     base = SimpleNamespace(cache_metadata=True)
-    strategy = SimpleNamespace(base_strategy=base)
+
+    class LoadStrategy:
+        base_strategy = base
+
+        @property
+        def cache_metadata(self) -> bool:
+            return self.base_strategy.cache_metadata
+
+    strategy = LoadStrategy()
     state = {"model": "tensor"}
 
     if as_keyword:
@@ -521,7 +554,8 @@ def test_adapter_and_resolver_pin_same_public_commit(monkeypatch: pytest.MonkeyP
     integration, _ = _load_integration(monkeypatch)
     resolver = (REPO_ROOT / "scripts/prepare.sh").read_text()
 
-    assert f"COMMIT_HASH=${{MEGATRON_COMMIT:-{integration.SUPPORTED_MEGATRON_COMMIT}}}" in resolver
+    assert f"COMMIT_HASH=${{MEGATRON_COMMIT:-{integration.DEFAULT_MEGATRON_COMMIT}}}" in resolver
+    assert integration.SUPPORTED_MEGATRON_COMMIT in (REPO_ROOT / "README.md").read_text()
     assert "https://github.com/NVIDIA/Megatron-LM.git" in resolver
     assert "gitlab" not in resolver.lower()
     assert "git -c protocol.version=1 clone" in resolver
