@@ -32,6 +32,10 @@ checkout or set `MEGATRON_COMMIT=16251ac1221f4814cd39350def05cefa3c36734a`
 when running `scripts/prepare.sh`. Install `nvrx_checkpointing` in the
 training container on every node.
 
+Use separate save directories when alternating between these revisions.
+Megatron main resumes from `latest_train_state.pt`, which the production
+revision leaves at the iteration last saved by Megatron main.
+
 The only required sbatch change is to run the Megatron entrypoint through the
 integration module. For example, change:
 

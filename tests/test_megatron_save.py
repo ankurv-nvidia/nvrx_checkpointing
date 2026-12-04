@@ -610,7 +610,7 @@ def test_main_save_publishes_training_state_after_durability(
         assert not latest_train_state.exists()
         events.append("durable")
 
-    def callback() -> None:
+    def check_persisted_state() -> None:
         assert tracker.read_text() == "40"
         assert train_state_file.read_bytes() == latest_train_state.read_bytes()
         recovery = save.torch.load(latest_train_state, weights_only=True)
@@ -622,7 +622,6 @@ def test_main_save_publishes_training_state_after_durability(
             "floating_point_operations_so_far": 50,
             "release": False,
         }
-        events.append("callback")
 
     monkeypatch.setattr(save, "_USES_CHECKPOINT_CONFIG", True)
     monkeypatch.setattr(save.global_vars, "get_run_config", lambda: config, raising=False)
@@ -644,7 +643,7 @@ def test_main_save_publishes_training_state_after_durability(
     monkeypatch.setattr(save.torch.distributed, "get_rank", lambda: 0)
     request = save.SaveCheckpointArgs(
         saved_iteration, object(), None, None, 50, dp_cp_group="dp-cp",
-        output_directory=str(output_directory), verify_integrity=False, on_saved=callback,
+        output_directory=str(output_directory), verify_integrity=False,
     )
 
     save._save_checkpoint_impl(request, 123)
@@ -653,7 +652,8 @@ def test_main_save_publishes_training_state_after_durability(
         assert not latest_train_state.exists()
         state.consumed_train_samples += 32
         save.maybe_finalize_async_save(blocking=True)
-    assert events == ["durable", "callback"]
+    assert events == ["durable"]
+    check_persisted_state()
 
 
 @pytest.mark.parametrize("fails", [False, True])
