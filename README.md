@@ -116,9 +116,10 @@ run_cmd="python -u -m nvrx_checkpointing.megatron.integration ${REPO_DIR}/pretra
 ```
 
 Keep the existing `--ckpt-format torch_dist`, `--save`, `--load`, and
-`--save-interval` arguments. This launcher is native-only and does not patch
-Megatron's argument parser or optimizer classes. It stages each checkpoint and
-lets the checkpoint daemon persist it. Saves are chained back-to-back: a later
+`--save-interval` arguments. This launcher installs native checkpointing and
+preserves distributed Lion step counters with Emerging Optimizers 0.5.
+Counters absent from older checkpoints start at zero. It stages each checkpoint
+and lets the checkpoint daemon persist it. Saves are chained back-to-back: a later
 checkpoint waits for the previous one to become durable before taking its next
 snapshot. With `--async-save`, the durability wait and tracker-file update run
 off the training thread through the package's rank-local queue. If the previous
@@ -128,4 +129,5 @@ log line.
 
 Comparison harnesses that need a `native`/`nvrx` selector can opt in to
 `nvrx_checkpointing.megatron.provider`; reference runs should not install the
-native integration.
+native integration. The comparison provider installs the same Lion counter
+compatibility for reference runs.

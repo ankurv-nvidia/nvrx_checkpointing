@@ -30,7 +30,10 @@ def add_arguments(parser: Any) -> Any:
 
 
 def compose_extra_args_provider(provider: Callable[[Any], Any] | None) -> Callable[[Any], Any]:
-    """Compose an existing Megatron argument provider with the selector."""
+    """Composes the selector and installs shared optimizer compatibility."""
+    from .optimizer_compat import install  # noqa: PLC0415
+
+    install()
 
     def combined(parser: Any) -> Any:
         if provider is not None:
