@@ -232,26 +232,41 @@ PyTorch DCP also writes the metadata file in the background, but by default copi
 
 ## Initialize a writer
 
-After distributed initialization, applications create a rank-local writer for
-one logical checkpoint root:
+Applications agree a distinct session ID for each logical checkpoint stream,
+resolve the participating peers, and construct a rank-local writer:
 
 ```python
+from random import SystemRandom
+
 import torch.distributed as dist
 from nvrx_checkpointing.megatron import save as native
+from nvrx_checkpointing.peers import detect_peers_from_process_group, get_ordered_peers
 
-writer = native.initialize_checkpoint_writer(
-    dist.group.WORLD, checkpoint_root="/checkpoints/train",
+process_group = dist.group.WORLD
+rank, world_size = process_group.rank(), process_group.size()
+ordered_peers = (
+    get_ordered_peers(rank, world_size, process_group)
+    or detect_peers_from_process_group(process_group)
+)
+session = [SystemRandom().randrange(1, (1 << 32) - 1) if rank == 0 else None]
+if world_size > 1:
+    dist.broadcast_object_list(
+        session, src=dist.get_global_rank(process_group, 0), group=process_group,
+    )
+writer = native.CheckpointWriter(
+    session[0], rank, world_size, ordered_peers=ordered_peers,
 )
 ```
 
-Both the concrete process group and `checkpoint_root` are required.
-Initialization resolves rank, world size and ordered peers, broadcasts one
-shared random session ID, and constructs the C++ writer. The writer is cached by
-process group and the root's string value. Repeated calls reuse it without
-another discovery or broadcast. Different roots initialize independent writers,
-including separate model components in the same group. The root identifies the
-logical stream and stays the same across iteration directories. All ranks in
-the group initialize the same logical roots in the same order.
+The constructor requires a session ID, rank, world size and ordered peers. It
+creates the C++ root locally and owns the snapshot sequence. Session IDs are
+unsigned 32-bit values below the reserved value `2**32 - 1`. All participating
+ranks use the same session ID and topology. Each independent stream uses another
+session ID and writer.
+Applications retain their writer across saves, including changes to the
+destination directory. The Bridge state and Megatron launcher each retain their
+own writer. Native keeps no process-global writer cache and performs no
+distributed setup in the constructor.
 
 ## Save a complete state dictionary
 
@@ -270,18 +285,19 @@ native.save_state_dict_checkpoint(
 ```
 
 The first complete save registers the shard structure. Later saves reuse that
-structure and update its tensor values and serialized common state. A change to
-shard keys, shapes, dtypes or placements raises a clear error; each writer has a
-fixed shard structure. Another logical root provides an independent writer for
-another fixed structure. `content_metadata` adds checkpoint content metadata to
-the supplied state. `verify_integrity=True` writes the rank-0 integrity manifest
+structure and update its values. Callers keep shard keys, shapes, dtypes,
+placements and serialized-object sizes constant for each writer. Sharded objects
+use the C++ binding's ordinary serialization path. Another writer provides an
+independent stream for another fixed structure. `content_metadata` adds checkpoint
+content metadata to the supplied state. `verify_integrity=True` writes the rank-0 integrity manifest
 before that rank's publication callbacks.
 
 A synchronous save waits for durability and local integrity checks and returns
 `None`. An asynchronous save returns a request after staging. Its `future`
 tracks the daemon's global durability result. Future completion alone does not
-run publication callbacks. Native save and finalization perform no distributed
-lookup, reduction, broadcast or barrier.
+run publication callbacks. Native preparation, submission and finalization
+perform no distributed lookup, reduction, broadcast or barrier. Application
+shard factories and publication callbacks own any communication they perform.
 
 ## Async completion and publication
 
@@ -342,19 +358,23 @@ from nvrx_checkpointing.peers import detect_peers_from_process_group
 ordered_peers = detect_peers_from_process_group(dist.group.WORLD)
 ```
 
-Writer initialization invokes this detector when the getter has no topology.
-Discovered host ranks are contiguous and equally sized. Resolved host ordering
-stays fixed for the process lifetime.
+The Bridge and Megatron adapters invoke this detector when the getter has no
+topology. Discovered host ranks are contiguous and equally sized. Resolved host
+ordering stays fixed for the process lifetime.
 
 ## Megatron integration and load
 
 The Megatron launcher installs process-local save and completion bindings. Its
-save wrapper initializes the writer lazily for the configured output root, then
-`save_checkpoint(SaveCheckpointArgs(...))` builds Megatron's complete training
-state and calls the same writer-based save API used by Megatron-Bridge. This
+save wrapper initializes and retains its writer lazily, then
+`save_checkpoint(SaveCheckpointArgs(...), writer=writer)` builds Megatron's
+complete training state and calls the same writer-based save API used by
+Megatron-Bridge. This
 integration requires no Megatron-LM source changes. Checkpoint loading uses the
 existing Megatron/DCP reader and preserves quantized load templates. Native
 registration starts at the first complete save after loading or initialization.
+Megatron's training-state builders retain their ordinary distributed behavior,
+including optional RNG gathering. The Native save of that complete state uses
+no Torch-distributed operations.
 
 ## Future API Changes
 

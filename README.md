@@ -127,18 +127,16 @@ native integration.
 
 ### Libraries saving complete state
 
-After distributed initialization, create a Native writer for the logical
-checkpoint root. Repeated initialization for the same group and root returns
-the same writer. All ranks initialize the same logical roots in the same
-order. Components with different shard structures use separate roots, even when
-they share a process group:
+Create a Native writer using an agreed session ID, rank, world size and ordered
+peers. The application owns distributed setup; the writer owns the C++ root and
+snapshot sequence. See [API Surface](docs/Design.md#api-surface) for complete
+initialization:
 
 ```python
-import torch.distributed as dist
 from nvrx_checkpointing.megatron import save as native
 
-writer = native.initialize_checkpoint_writer(
-    dist.group.WORLD, checkpoint_root="/checkpoints/train",
+writer = native.CheckpointWriter(
+    session_id, rank, world_size, ordered_peers=ordered_peers,
 )
 
 
@@ -147,13 +145,14 @@ def save_state(build_state, checkpoint_dir):
     native.save_state_dict_checkpoint(build_state(), checkpoint_dir, writer=writer)
 ```
 
-The root stays the same across iterations; `checkpoint_dir` names the exact
-iteration directory. Initialization resolves peers, agrees one session ID and
-creates the rank-local writer. Save and finalization perform no distributed
-calls. The first complete save registers the shard structure; subsequent saves
-reuse it. A later change to shard keys, shapes, dtypes or placements raises a
-clear error. A different fixed structure uses a writer for another logical root.
-Tensor values and serialized common-state contents can change between saves.
+Retain the writer across iterations; `checkpoint_dir` names the exact iteration
+directory. Each independent writer uses a distinct session ID shared by its
+participating ranks. Native preparation, submission and finalization perform no
+distributed calls. The first complete save registers the shard structure;
+subsequent saves reuse it. Callers keep shard structure and serialized-object
+sizes constant for that writer. Tensor values can change between saves. Another
+fixed structure uses another writer. The C++ serializer handles sharded objects
+directly.
 
 Megatron-Bridge selects native storage when the wheel is installed. Set
 `NVRX_CHECKPOINT_BACKEND=python` or `native` before its first backend lookup
@@ -175,6 +174,7 @@ cached state views.
 Before initializing the writer, applications can configure rank-ordered hosts:
 
 ```python
+import torch.distributed as dist
 from nvrx_checkpointing.peers import OrderedPeers, set_ordered_peers
 
 set_ordered_peers(
@@ -192,7 +192,7 @@ detect_peers_from_process_group(dist.group.WORLD)
 
 Peer configuration, lookup and group discovery require a concrete process
 group. Groups have independent topology, and every participating rank uses the
-same host ordering. Writer initialization uses covering scheduler or launcher
-metadata for WORLD and invokes explicit group discovery when that metadata does
-not describe its ranks. Host ranks are contiguous and equally sized. Resolved
-host ordering stays fixed for the process lifetime.
+same host ordering. The Bridge and Megatron adapters use covering scheduler or
+launcher metadata for WORLD and invoke explicit group discovery when that
+metadata does not describe their ranks. Host ranks are contiguous and equally
+sized. Resolved host ordering stays fixed for the process lifetime.

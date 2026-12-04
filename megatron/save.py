@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING
 import torch
 from megatron.core import mpu
 from megatron.core.dist_checkpointing import validation as checkpoint_validation
-from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.state_dict_utils import save_preprocess
 from megatron.core.msc_utils import maybe_msc
 from megatron.core.rerun_state_machine import get_rerun_state_machine
@@ -50,19 +49,14 @@ _DCP_COMMON_STATE_KEY = "common_state/shard_0_1"
 _CONTENT_METADATA_KEY = "content_metadata"
 _RERUN_STATE_KEY = "rerun_state_machine"
 _RNG_STATE_KEY = "rng_state"
-_SERIALIZED_SHARDED_OBJECT_ATTR = "_nvrx_serialized_blob"
-_COMMON_STATE_PADDING = 512
-_COMMON_STATE_ALIGNMENT = 1024
 
 
 class CheckpointWriter:
-    """Own one fixed shard registration and its snapshot sequence."""
+    """Own the C++ checkpoint root and its snapshot sequence."""
 
     def __init__(self, session_id: int, rank: int, world_size: int, *, ordered_peers: OrderedPeers) -> None:
         self.root = checkpoint.model_state.create_root(session_id, rank, world_size, **ordered_peers.checkpoint_args())
-        self.schema: tuple | None = None
         self.snapshot_id = 0
-        self.object_capacities: dict[str, int] = {}
 
 
 @dataclass
@@ -128,32 +122,7 @@ def _checkpoint_span(name: str, iteration: int) -> AbstractContextManager[object
     )
 
 
-def _prepare_rng_sharded_object_blobs(value: object, capacities: dict[str, int]) -> None:
-    """Serialize RNG objects using the writer's fixed blob capacities."""
-    if isinstance(value, (dict, list, tuple)):
-        for child in value.values() if isinstance(value, dict) else value:
-            _prepare_rng_sharded_object_blobs(child, capacities)
-        return
-    if type(value).__name__ != "ShardedObject" or not hasattr(value, "data") or not hasattr(value, "unique_key"):
-        return
-
-    buffer = io.BytesIO()
-    torch.save([value.data], buffer)
-    serialized = buffer.getvalue()
-    unique_key = str(value.unique_key)
-    padded_size = len(serialized) + _COMMON_STATE_PADDING
-    capacity = capacities.setdefault(
-        unique_key,
-        ((padded_size + _COMMON_STATE_ALIGNMENT - 1) // _COMMON_STATE_ALIGNMENT) * _COMMON_STATE_ALIGNMENT,
-    )
-    if len(serialized) > capacity:
-        raise RuntimeError(
-            f"sharded object '{unique_key}' serialized to {len(serialized)} bytes, exceeding its registered {capacity}-byte capacity",
-        )
-    setattr(value, _SERIALIZED_SHARDED_OBJECT_ATTR, serialized.ljust(capacity, b"\0"))
-
-
-def save_state_dict_checkpoint(  # noqa: C901, PLR0913
+def save_state_dict_checkpoint(  # noqa: PLR0913
     state_dict: dict,
     checkpoint_dir: str | Path,
     *,
@@ -162,10 +131,8 @@ def save_state_dict_checkpoint(  # noqa: C901, PLR0913
     content_metadata: dict | None = None,
     verify_integrity: bool = False,
 ) -> _PendingSave | None:
-    """Save complete state through an initialized writer with a fixed shard structure."""
+    """Save complete state with fixed shard structure and serialized-object sizes."""
     global _executor, _pending  # noqa: PLW0603
-    if writer is None:
-        raise TypeError("writer must be an initialized checkpoint writer")
     maybe_finalize_async_save(blocking=True)
     if content_metadata is not None:
         state_dict = {**state_dict, _CONTENT_METADATA_KEY: content_metadata}
@@ -173,23 +140,16 @@ def save_state_dict_checkpoint(  # noqa: C901, PLR0913
     snapshot_id = writer.snapshot_id + 1
     with preserve_quantized_tensors():
         sharded_part, common = save_preprocess(state_dict, validate_access_integrity=False)
-        for key, value in sharded_part.items():
-            if isinstance(key, str) and key.partition(".")[0] == _RNG_STATE_KEY:
-                _prepare_rng_sharded_object_blobs(value, writer.object_capacities)
         captured = dict(sharded_part)
         if root.globalRank == 0:
             with _checkpoint_span("nvrx.checkpoint.register_state_dict.serialize_common_state", snapshot_id):
                 buffer = io.BytesIO()
                 torch.save([common], buffer)
                 captured[_DCP_COMMON_STATE_KEY] = buffer.getvalue()
-    schema = tuple(value.without_data() for value in nested_values(captured) if hasattr(value, "without_data"))
-    if writer.schema is not None and schema != writer.schema:
-        raise RuntimeError("native checkpoint shard structure changed after its first complete save; initialize a new writer")
     root.register_state_dict(captured)
-    if writer.schema is None:
+    if writer.snapshot_id == 0:
         root.finalize_registry()
         root.wait_for_async_completion()
-        writer.schema = schema
     writer.snapshot_id = snapshot_id
     root.startedAt = time.time_ns()
     root.save_async(snapshot_id, checkpoint_dir)
@@ -209,9 +169,8 @@ def save_state_dict_checkpoint(  # noqa: C901, PLR0913
 class NativeAsyncCallsQueue:
     """Progress the process's pending native checkpoint save."""
 
-    def schedule_async_request(self, request: object) -> None:
-        if not isinstance(request, _PendingSave):
-            raise TypeError("NativeAsyncCallsQueue requires a native checkpoint request")
+    def schedule_async_request(self, request: _PendingSave) -> None:
+        del request
 
     def maybe_finalize_async_calls(self, blocking: bool = False, no_dist: bool = False) -> list:
         del no_dist

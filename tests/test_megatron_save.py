@@ -53,14 +53,6 @@ def save(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType]:
     monkeypatch.setattr(peers, "_configured_peers", {})
     monkeypatch.setattr(peers, "_resolved_peers", {})
 
-    def nested_values(value: dict | list) -> Generator[object]:
-        for child in value.values() if isinstance(value, dict) else value:
-            if isinstance(child, (dict, list)):
-                yield from nested_values(child)
-            else:
-                yield child
-
-    dict_utils = _module("megatron.core.dist_checkpointing.dict_utils", nested_values=nested_values)
     state_dict_utils = _module("megatron.core.dist_checkpointing.state_dict_utils", save_preprocess=lambda state, **_kwargs: (state, {}))
     msc_utils = _module("megatron.core.msc_utils", maybe_msc=SimpleNamespace(open=open))
     rerun = _module("megatron.core.rerun_state_machine", get_rerun_state_machine=SimpleNamespace)
@@ -94,7 +86,6 @@ def save(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType]:
         "megatron": megatron,
         "megatron.core": core,
         "megatron.core.dist_checkpointing": _module("megatron.core.dist_checkpointing", validation=SimpleNamespace()),
-        "megatron.core.dist_checkpointing.dict_utils": dict_utils,
         "megatron.core.dist_checkpointing.state_dict_utils": state_dict_utils,
         "megatron.core.msc_utils": msc_utils,
         "megatron.core.rerun_state_machine": rerun,
@@ -181,7 +172,6 @@ def _mock_registration(save: ModuleType, root: object) -> None:
     root.register_state_dict = lambda _state: None
     writer = _writer_for(save)
     writer.root = root
-    writer.schema = ()
     writer.snapshot_id = 39
 
 
@@ -854,7 +844,6 @@ def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913,
     checkpoint_writer = _writer_for(save)
     checkpoint_writer.root = root
     if initialized:
-        checkpoint_writer.schema = ()
         checkpoint_writer.snapshot_id = 19
     public_save = save.save_state_dict_checkpoint
 
@@ -892,13 +881,13 @@ def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913,
     ]
 
 
-def test_common_state_serialization_accepts_dynamic_sizes(
+def test_common_state_serialization_uses_each_save_values(
     save: ModuleType,
     writer: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    payloads = iter((b"a" * 100, b"b" * 200, b"c" * 2048))
+    payloads = iter((b"a" * 100, b"b" * 100, b"c" * 100))
     monkeypatch.setattr(save.torch, "save", lambda _value, buffer: buffer.write(next(payloads)))
     state = {"rerun_state_machine": "rerun handler"}
 
@@ -906,45 +895,7 @@ def test_common_state_serialization_accepts_dynamic_sizes(
         _submit_state(save, state, tmp_path / str(iteration)).result(timeout=5)
 
     actual = [state[save._DCP_COMMON_STATE_KEY] for state in writer.roots[0].states]
-    assert actual == [b"a" * 100, b"b" * 200, b"c" * 2048]
-
-
-@pytest.mark.parametrize("replica_id", [0, 1, (0, 1, 0)])
-def test_rng_sharded_object_padding_is_local_to_megatron_serialization(
-    save: ModuleType,
-    writer: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-    replica_id: int | tuple[int, ...],
-    tmp_path: Path,
-) -> None:
-    class ShardedObject:
-        def __init__(self, data: object) -> None:
-            self.data = data
-            self.unique_key = "rng_state/shard_0_1"
-            self.replica_id = replica_id
-
-    payloads = iter((b"a" * 100, b"b" * 200, b"c" * 2048))
-    monkeypatch.setattr(save.torch, "save", lambda _value, buffer: buffer.write(next(payloads)))
-    group = _WriterNamespace(1, 2)
-    first = ShardedObject({"iteration": 0})
-    second = ShardedObject({"iteration": 1})
-    root = _writer_for(save, group)
-    _submit_state(save, {"rng_state": first}, tmp_path / "first", writer=root).result(timeout=5)
-    _submit_state(save, {"rng_state": second}, tmp_path / "second", writer=root).result(timeout=5)
-    expected_capacity = save._COMMON_STATE_ALIGNMENT
-
-    first_blob = getattr(first, save._SERIALIZED_SHARDED_OBJECT_ATTR)
-    second_blob = getattr(second, save._SERIALIZED_SHARDED_OBJECT_ATTR)
-    assert len(first_blob) == len(second_blob) == expected_capacity
-    assert first_blob[:100] == b"a" * 100
-    assert second_blob[:200] == b"b" * 200
-    assert len(writer.roots) == 1
-
-    with pytest.raises(RuntimeError, match="exceeding its registered") as raised:
-        _submit_state(save, {"rng_state": ShardedObject({"iteration": 2})}, tmp_path / "rejected", writer=root)
-    assert str(raised.value) == (
-        f"sharded object 'rng_state/shard_0_1' serialized to 2048 bytes, exceeding its registered {expected_capacity}-byte capacity"
-    )
+    assert actual == [b"a" * 100, b"b" * 100, b"c" * 100]
 
 
 @pytest.fixture
@@ -988,7 +939,7 @@ def writer(save: ModuleType, monkeypatch: pytest.MonkeyPatch) -> Generator[Simpl
     released.set()
 
 
-def test_checkpoint_writers_own_independent_registration_and_snapshot_state(
+def test_checkpoint_writers_own_independent_snapshot_sequences(
     save: ModuleType,
     writer: SimpleNamespace,
     tmp_path: Path,
@@ -997,17 +948,12 @@ def test_checkpoint_writers_own_independent_registration_and_snapshot_state(
     second = _writer_for(save, _WriterNamespace())
     assert first.root is writer.roots[0]
     assert second.root is writer.roots[1]
-    assert first.schema is second.schema is None
     assert first.snapshot_id == second.snapshot_id == 0
-    assert first.object_capacities == second.object_capacities == {}
-    assert first.object_capacities is not second.object_capacities
 
     state = {"weight": ShardedTensor.from_rank_offsets("weight", torch.ones(4))}
     _submit_state(save, state, tmp_path / "first", writer=first).result(timeout=5)
     save.maybe_finalize_async_save(blocking=True)
-    assert first.schema == (state["weight"].without_data(),)
     assert first.snapshot_id == 1
-    assert second.schema is None
     assert second.snapshot_id == 0
     assert second.root.states == []
 
@@ -1272,7 +1218,7 @@ def test_shared_submit_staging_failure_does_not_enqueue_a_writer(
     assert save._pending is None
 
 
-def test_initialized_writers_keep_distinct_sessions_and_stable_blob_slots(
+def test_initialized_writers_keep_distinct_sessions_and_object_values(
     save: ModuleType,
     writer: SimpleNamespace,
     tmp_path: Path,
@@ -1285,57 +1231,30 @@ def test_initialized_writers_keep_distinct_sessions_and_stable_blob_slots(
         _submit_state(save, state, tmp_path / str(index), namespace=group).result(timeout=5)
 
     assert [root.identity[0] for root in writer.roots] == [1000, 1001]
-    blobs = [root.states[0]["rng_state"]._nvrx_serialized_blob for root in writer.roots]
-    assert len(blobs[0]) > len(blobs[1])
-    for namespace, root, blob in zip(groups, writer.roots, blobs):
-        value = root.states[0]["rng_state"]
-        assert save.torch.load(io.BytesIO(blob), weights_only=False) == [value.data]
-        assert _writer_for(save, namespace).object_capacities[value.unique_key] == len(blob)
-
-
-@pytest.mark.parametrize("kwargs", [{}, {"writer": None}], ids=["omitted", "none"])
-def test_shared_submit_requires_a_writer_before_progressing_pending_saves(
-    save: ModuleType,
-    writer: SimpleNamespace,
-    tmp_path: Path,
-    kwargs: dict,
-) -> None:
-    events = []
-    future = Future()
-    future.set_result(None)
-    pending = save._PendingSave(future, [lambda: events.append("published")])
-    save._pending = pending
-
-    with pytest.raises(TypeError, match="writer"):
-        save.save_state_dict_checkpoint({}, tmp_path, **kwargs)
-
-    assert save._pending is pending
-    assert events == []
-    assert writer.roots == []
-    assert save._executor is None
+    assert [root.states[0]["rng_state"].data for root in writer.roots] == [{"payload": "x" * length} for length in lengths]
 
 
 @pytest.mark.integration
 @pytest.mark.skipif(os.environ.get("MEGATRON_NATIVE_RUN_SERVER_TESTS") != "1", reason="requires checkpoint-server IPC support")
-@pytest.mark.parametrize("prepared", [False, True])
-def test_shared_submit_role_rng_shards_keep_stable_slots_across_saves(
+@pytest.mark.parametrize("use_queue", [False, True])
+def test_shared_submit_role_rng_shards_roundtrip_fixed_size_values(
     save: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    prepared: bool,
+    use_queue: bool,
 ) -> None:
     find_spec = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *args: None if name == "megatron" else find_spec(name, *args))
-    capacities = []
     raw_sizes = []
-    for index, length in enumerate((0, 32), 1):
+    for index, marker in enumerate(("a", "b"), 1):
         roles = {
-            f"rng_state.{role}": ShardedObject(f"rng_state.{role}", {"payload": role * length}, (1,), (0,))
+            f"rng_state.{role}": ShardedObject(f"rng_state.{role}", {"payload": role + marker * 32}, (1,), (0,))
             for role in ("language", "vision")
         }
         unrelated = ShardedObject("extra_state", {"model": "unchanged"}, (1,), (0,))
+        objects = [*roles.values(), unrelated]
         target = tmp_path / f"save{index}"
-        if prepared:
+        if use_queue:
             request = save.save_state_dict_checkpoint(
                 {**roles, "model_extra": unrelated},
                 target,
@@ -1349,65 +1268,24 @@ def test_shared_submit_role_rng_shards_keep_stable_slots_across_saves(
         else:
             _submit_state(save, {**roles, "model_extra": unrelated}, target).result(timeout=30)
 
-        blobs = [getattr(value, save._SERIALIZED_SHARDED_OBJECT_ATTR) for value in roles.values()]
-        capacities.append([len(blob) for blob in blobs])
-        assert not hasattr(unrelated, save._SERIALIZED_SHARDED_OBJECT_ATTR)
         buffer = io.BytesIO()
         save.torch.save([roles["rng_state.language"].data], buffer)
         raw_sizes.append(buffer.tell())
-        loaded = {value.unique_key: io.BytesIO() for value in roles.values()}
+        loaded = {value.unique_key: io.BytesIO() for value in objects}
         dcp.load(loaded, checkpoint_id=target)
-        for value in roles.values():
+        for value in objects:
             actual = loaded[value.unique_key]
             if isinstance(actual, io.BytesIO):
                 actual.seek(0)
                 actual = save.torch.load(actual, weights_only=False)
             assert actual == [value.data]
 
-    assert raw_sizes[0] != raw_sizes[1]
-    assert capacities[0] == capacities[1]
+    assert raw_sizes[0] == raw_sizes[1]
 
 
 @pytest.mark.integration
 @pytest.mark.skipif(os.environ.get("MEGATRON_NATIVE_RUN_SERVER_TESTS") != "1", reason="requires checkpoint-server IPC support")
-def test_shared_submit_rejects_schema_changes_and_preserves_the_durable_checkpoint(
-    save: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    find_spec = importlib.util.find_spec
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *args: None if name == "megatron" else find_spec(name, *args))
-    expected = {key: torch.arange(4, dtype=torch.float32) for key in ("weight", "optimizer.exp_avg")}
-    state = {"model": {key: ShardedTensor.from_rank_offsets(key, value) for key, value in expected.items()}}
-    target = tmp_path / "complete"
-    _submit_state(save, state, target).result(timeout=30)
-    save.maybe_finalize_async_save(blocking=True)
-    original_files = {item.name: item.read_bytes() for item in target.iterdir() if item.is_file()}
-    changed_states = [
-        {**state["model"], "extra": ShardedTensor.from_rank_offsets("extra", torch.ones(4))},
-        {"weight": state["model"]["weight"]},
-        {**state["model"], "weight": ShardedTensor.from_rank_offsets("weight", torch.ones(8))},
-        {**state["model"], "weight": ShardedTensor.from_rank_offsets("weight", torch.ones(4, dtype=torch.float64))},
-    ]
-    for index, changed in enumerate(changed_states):
-        rejected = tmp_path / f"rejected{index}"
-        with pytest.raises(RuntimeError, match="shard structure changed after its first complete save"):
-            _submit_state(save, {"model": changed}, rejected)
-        assert not rejected.exists()
-        assert save._pending is None
-        assert {item.name: item.read_bytes() for item in target.iterdir() if item.is_file()} == original_files
-    metadata = dcp.FileSystemReader(target).read_metadata()
-    assert set(metadata.state_dict_metadata) == {*expected, save._DCP_COMMON_STATE_KEY}
-    loaded = {key: torch.zeros_like(value) for key, value in expected.items()}
-    dcp.load(loaded, checkpoint_id=target)
-    assert all(torch.equal(loaded[key], value) for key, value in expected.items())
-    _submit_state(save, state, tmp_path / "valid-again").result(timeout=30)
-    save.maybe_finalize_async_save(blocking=True)
-
-
-@pytest.mark.integration
-@pytest.mark.skipif(os.environ.get("MEGATRON_NATIVE_RUN_SERVER_TESTS") != "1", reason="requires checkpoint-server IPC support")
-def test_shared_submit_rebinds_variable_common_blobs_without_rotating_root(
+def test_shared_submit_refreshes_common_values_without_rotating_root(
     save: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1416,8 +1294,8 @@ def test_shared_submit_rebinds_variable_common_blobs_without_rotating_root(
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *args: None if name == "megatron" else find_spec(name, *args))
     monkeypatch.setattr(save, "save_preprocess", lambda state, **_kwargs: ({"model": state["model"]}, state["common"]))
     roots = []
-    for index, length in enumerate((0, 16384, 32), 1):
-        common = {"iteration": index, "payload": "x" * length}
+    for index, marker in enumerate(("a", "b", "c"), 1):
+        common = {"iteration": index, "payload": marker * 32}
         weight = ShardedTensor.from_rank_offsets("weight", save.torch.ones(4) * index)
         target = tmp_path / f"save{index}"
         _submit_state(save, {"model": {"weight": weight}, "common": common}, target).result(timeout=30)
@@ -1495,23 +1373,6 @@ def test_prepared_sync_save_finishes_integrity_before_return(
     assert writer.events[-1][0] == "durable"
     assert events == [tmp_path]
     assert save._pending is None
-
-
-def test_native_queue_rejects_foreign_requests_while_native_is_unready(save: ModuleType) -> None:
-    future = Future()
-    events = []
-    save._pending = save._PendingSave(future, finalize_fns=[lambda: events.append("native published")])
-    queue = save.NativeAsyncCallsQueue()
-    assert queue.get_num_unfinalized_calls() == 1
-    with pytest.raises(TypeError, match="requires a native checkpoint request"):
-        queue.schedule_async_request(SimpleNamespace(add_finalize_fn=events.append))
-    assert queue.get_num_unfinalized_calls() == 1
-    assert queue.maybe_finalize_async_calls(no_dist=True) == []
-    assert events == []
-    future.set_result(None)
-    queue.close()
-    assert events == ["native published"]
-    assert queue.get_num_unfinalized_calls() == 0
 
 
 def test_save_module_has_no_distributed_operations(save: ModuleType) -> None:
@@ -1604,36 +1465,6 @@ def test_first_complete_save_registers_optimizer_created_after_load(
     assert events.count("finalize") == 1
 
 
-@pytest.mark.parametrize("change", ["add", "remove", "shape", "dtype"])
-def test_fixed_schema_rejects_changes_before_registration_and_staging(
-    save: ModuleType,
-    writer: SimpleNamespace,
-    tmp_path: Path,
-    change: str,
-) -> None:
-    original = {"weight": ShardedTensor.from_rank_offsets("weight", torch.ones(4))}
-    _submit_state(save, original, tmp_path / "first").result(timeout=5)
-    save.maybe_finalize_async_save(blocking=True)
-    events = list(writer.events)
-    captured = list(writer.roots[0].states)
-    changed = dict(original)
-    if change == "add":
-        changed["optimizer"] = ShardedTensor.from_rank_offsets("optimizer.exp_avg", torch.zeros(4))
-    elif change == "remove":
-        changed.clear()
-    else:
-        value = torch.ones(8) if change == "shape" else torch.ones(4, dtype=torch.float64)
-        changed["weight"] = ShardedTensor.from_rank_offsets("weight", value)
-    with pytest.raises(RuntimeError, match="shard structure changed after its first complete save"):
-        _submit_state(save, changed, tmp_path / "rejected")
-    assert writer.events == events
-    assert writer.roots[0].states == captured
-    assert save._pending is None
-    _submit_state(save, original, tmp_path / "valid-again").result(timeout=5)
-    save.maybe_finalize_async_save(blocking=True)
-    assert writer.events.count("finalize") == 1
-
-
 @pytest.mark.parametrize("rank", [0, 1])
 def test_shared_save_uses_the_initialized_writer_identity_without_collectives(
     save: ModuleType,
@@ -1709,34 +1540,3 @@ def test_native_queue_abort_discards_callbacks_and_closes_the_executor(save: Mod
     assert save._executor is None
     assert queue.get_num_unfinalized_calls() == 0
     assert events == ["shutdown"]
-
-
-@pytest.mark.usefixtures("writer")
-def test_rng_blob_capacity_is_independent_for_each_initialized_writer(
-    save: ModuleType,
-    tmp_path: Path,
-) -> None:
-    small_writer = _writer_for(save, _WriterNamespace())
-    large_writer = _writer_for(save, _WriterNamespace())
-
-    def state(size: int) -> dict:
-        return {"rng_state": ShardedObject("rng_state", {"payload": "x" * size}, (1,), (0,))}
-
-    small = state(0)
-    large = state(20000)
-    _submit_state(save, small, tmp_path / "small", writer=small_writer).result(timeout=5)
-    _submit_state(save, large, tmp_path / "large", writer=large_writer).result(timeout=5)
-    key = small["rng_state"].unique_key
-    small_capacity = small_writer.object_capacities[key]
-    large_capacity = large_writer.object_capacities[key]
-    assert small_capacity < large_capacity
-    assert len(small_writer.root.states) == len(large_writer.root.states) == 1
-    save.maybe_finalize_async_save(blocking=True)
-    with pytest.raises(RuntimeError, match="exceeding its registered"):
-        _submit_state(save, state(20000), tmp_path / "small-rejected", writer=small_writer)
-    assert len(small_writer.root.states) == len(large_writer.root.states) == 1
-    assert small_writer.object_capacities[key] == small_capacity
-    assert large_writer.object_capacities[key] == large_capacity
-    _submit_state(save, state(0), tmp_path / "small-again", writer=small_writer).result(timeout=5)
-    save.maybe_finalize_async_save(blocking=True)
-    assert [len(small_writer.root.states), len(large_writer.root.states)] == [2, 1]
