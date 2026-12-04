@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 SUPPORTED_MEGATRON_COMMIT = "16251ac1221f4814cd39350def05cefa3c36734a"
+DEFAULT_MEGATRON_COMMIT = "079f1d4add961c17411f784c8e5cdc4e8c66f641"
 
 _NATIVE_SAVE_MARKER = "_nvrx_checkpointing_native_save_installed"
 _NATIVE_ASYNC_MARKER = "_nvrx_checkpointing_native_async_installed"
@@ -34,21 +35,24 @@ def _read_metadata_uncached(strategy: Any) -> None:
     Megatron's only cached metadata reader belongs to NVIDIA Resiliency
     Extension, and a training process loads its checkpoint once.
     """
-    while strategy is not None:
-        if getattr(strategy, "cache_metadata", False):
-            strategy.cache_metadata = False
-        strategy = getattr(strategy, "base_strategy", None)
+    while (base := getattr(strategy, "base_strategy", None)) is not None:
+        strategy = base
+    if getattr(strategy, "cache_metadata", False):
+        strategy.cache_metadata = False
 
 
 def _install_load_registration() -> None:
     """Coordinate native registration around Megatron's checkpoint load."""
-    from megatron.core import dist_checkpointing  # type: ignore[import-not-found]
+    from megatron.core import dist_checkpointing, safe_globals  # type: ignore[import-not-found]
     from megatron.training import training as training_module  # type: ignore[import-not-found]
 
     if getattr(dist_checkpointing, _NATIVE_LOAD_MARKER, False):
         return
 
     from . import save as native_save
+
+    if (unpickler := getattr(safe_globals, "SafeDCPUnpickler", None)) is not None:
+        unpickler._SAFE_CLASSES |= {("torch", "strided")}  # noqa: SLF001
 
     original_load = dist_checkpointing.load
 
@@ -117,6 +121,8 @@ def _install_save_wrapper() -> None:
         call = save_signature.bind(*args, **kwargs)
         call.apply_defaults()
         values = call.arguments
+        if values.get("ckpt_format") not in (None, "torch_dist") or values.get("adapter_key_filter") is not None:
+            raise NotImplementedError("native checkpointing supports full torch_dist checkpoints")
         return native_save.save_checkpoint(
             native_save.SaveCheckpointArgs(
                 iteration=values["iteration"],
@@ -132,6 +138,9 @@ def _install_save_wrapper() -> None:
                 dp_gtp_remat_group=values.get("dp_gtp_remat_group"),
                 cp_group=values.get("cp_group"),
                 rng_state_key_prefix=values.get("rng_state_key_prefix", ""),
+                output_directory=values.get("save"),
+                verify_integrity=values.get("verify_integrity"),
+                on_saved=values.get("on_saved"),
             ),
         )
 
@@ -166,7 +175,7 @@ def main(argv: list[str] | None = None) -> None:
     runpy.run_path(str(entrypoint), run_name="__main__")
 
 
-__all__ = ["SUPPORTED_MEGATRON_COMMIT", "install", "main"]
+__all__ = ["DEFAULT_MEGATRON_COMMIT", "SUPPORTED_MEGATRON_COMMIT", "install", "main"]
 
 
 if __name__ == "__main__":

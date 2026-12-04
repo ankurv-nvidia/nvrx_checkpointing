@@ -115,7 +115,12 @@ def test_save_checkpoint_captures_entry_time_before_implementation() -> None:
     assert memory_checks == [True]
 
 
-def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, SimpleNamespace]:
+def _load_integration(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    safe_dcp_metadata: bool = False,
+    legacy_checkpoint_api: bool = False,
+) -> tuple[ModuleType, SimpleNamespace]:
     calls = SimpleNamespace(
         init=[],
         finalize=[],
@@ -189,6 +194,10 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
     megatron.__path__ = []
     megatron_core = ModuleType("megatron.core")
     megatron_core.__path__ = []
+    safe_globals = ModuleType("megatron.core.safe_globals")
+    if safe_dcp_metadata:
+        safe_globals.SafeDCPUnpickler = type("SafeDCPUnpickler", (), {"_SAFE_CLASSES": frozenset({("torch", "Size")})})
+    megatron_core.safe_globals = safe_globals
     dist_checkpointing = ModuleType("megatron.core.dist_checkpointing")
     dist_checkpointing.__path__ = []
     dict_utils = ModuleType("megatron.core.dist_checkpointing.dict_utils")
@@ -238,8 +247,15 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
         opt_param_scheduler: Any,
         num_floating_point_operations_so_far: int,
         checkpointing_context: Any = None,
+        pipeline_rank: Any = None,
+        expert_rank: Any = None,
+        tensor_rank: Any = None,
+        pipeline_parallel: Any = None,
+        expert_parallel: Any = None,
+        non_persistent_ckpt: bool = False,
         train_data_iterator: Any = None,
         preprocess_common_state_dict_fn: Any = None,
+        release: bool = False,
         tp_group: Any = None,
         pp_group: Any = None,
         dp_cp_group: Any = None,
@@ -248,6 +264,12 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
         expt_dp_group: Any = None,
         rng_state_key_prefix: str = "",
         cp_group: Any = None,
+        on_saved: Any = None,
+        *,
+        save: str | None = None,
+        ckpt_format: str | None = None,
+        verify_integrity: bool | None = None,
+        adapter_key_filter: Any = None,
     ) -> str:
         return "reference"
 
@@ -269,8 +291,35 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
         del optimizer, opt_param_scheduler, tp_group, pp_group, dp_cp_group, dp_group, rng_state_key_prefix
         return dist_checkpointing.load(state, "/checkpoint")
 
+    def legacy_reference_save(
+        iteration: int,
+        model: Any,
+        optimizer: Any,
+        opt_param_scheduler: Any,
+        num_floating_point_operations_so_far: int,
+        checkpointing_context: Any = None,
+        pipeline_rank: Any = None,
+        expert_rank: Any = None,
+        tensor_rank: Any = None,
+        pipeline_parallel: Any = None,
+        expert_parallel: Any = None,
+        non_persistent_ckpt: bool = False,
+        train_data_iterator: Any = None,
+        preprocess_common_state_dict_fn: Any = None,
+        release: bool = False,
+        tp_group: Any = None,
+        pp_group: Any = None,
+        dp_cp_group: Any = None,
+        dp_group: Any = None,
+        dp_gtp_remat_group: Any = None,
+        expt_dp_group: Any = None,
+        rng_state_key_prefix: str = "",
+        cp_group: Any = None,
+    ) -> str:
+        return "reference"
+
     training_module.load_checkpoint = reference_load_checkpoint
-    training_module.save_checkpoint = reference_save
+    training_module.save_checkpoint = legacy_reference_save if legacy_checkpoint_api else reference_save
     training_module.train = train
     training_args = SimpleNamespace(fp4_param_gather=False, fp8=False, fp8_param_gather=False)
     training_module.get_args = lambda: training_args
@@ -302,6 +351,7 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
         "megatron.core.dist_checkpointing": dist_checkpointing,
         "megatron.core.dist_checkpointing.dict_utils": dict_utils,
         "megatron.core.dist_checkpointing.mapping": mapping,
+        "megatron.core.safe_globals": safe_globals,
         "megatron.training": training_package,
         "megatron.training.initialize": initialize_module,
         "megatron.training.inprocess_restart": restart_module,
@@ -322,6 +372,7 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
     integration.install()
 
     calls.dist_checkpointing = dist_checkpointing
+    calls.safe_globals = safe_globals
     calls.sharded_tensor = ShardedTensor
     calls.initialize_module = initialize_module
     calls.restart_module = restart_module
@@ -384,7 +435,32 @@ def test_training_save_forwards_constructed_groups(monkeypatch: pytest.MonkeyPat
         "dp_gtp_remat_group": "dp-gtp-remat",
         "cp_group": "cp",
         "rng_state_key_prefix": "grid.",
+        "output_directory": None,
+        "verify_integrity": None,
+        "on_saved": None,
     }
+
+
+def test_training_save_forwards_main_checkpoint_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, calls = _load_integration(monkeypatch)
+
+    calls.training_module.save_checkpoint(
+        10, "model", "optimizer", "scheduler", 123, save="/other", ckpt_format="torch_dist", verify_integrity=False,
+    )
+
+    (save_args,), _ = calls.native_saves[0]
+    assert save_args.output_directory == "/other"
+    assert save_args.verify_integrity is False
+
+
+def test_training_save_forwards_megatron_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, calls = _load_integration(monkeypatch)
+    on_saved = object()
+
+    calls.training_module.save_checkpoint(10, "model", "optimizer", "scheduler", 123, on_saved=on_saved)
+
+    (save_args,), _ = calls.native_saves[0]
+    assert save_args.on_saved is on_saved
 
 
 def test_train_does_not_register_state_without_a_load(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -467,11 +543,28 @@ def test_native_load_forwards_the_caller_arguments_unchanged(monkeypatch: pytest
     assert calls.native_loads == []
 
 
+def test_native_dcp_metadata_registers_only_the_layout_constant(monkeypatch: pytest.MonkeyPatch) -> None:
+    integration, calls = _load_integration(monkeypatch, safe_dcp_metadata=True)
+    integration.install()
+
+    allowed = frozenset({("torch", "Size"), ("torch", "strided")})
+    observed = calls.safe_globals.SafeDCPUnpickler._SAFE_CLASSES  # noqa: SLF001
+    assert observed == allowed
+
+
 @pytest.mark.parametrize("as_keyword", [False, True])
 def test_native_load_reads_metadata_without_the_extension_cache(monkeypatch: pytest.MonkeyPatch, as_keyword: bool) -> None:
     _, calls = _load_integration(monkeypatch)
     base = SimpleNamespace(cache_metadata=True)
-    strategy = SimpleNamespace(base_strategy=base)
+
+    class LoadStrategy:
+        base_strategy = base
+
+        @property
+        def cache_metadata(self) -> bool:
+            return self.base_strategy.cache_metadata
+
+    strategy = LoadStrategy()
     state = {"model": "tensor"}
 
     if as_keyword:
@@ -521,7 +614,8 @@ def test_adapter_and_resolver_pin_same_public_commit(monkeypatch: pytest.MonkeyP
     integration, _ = _load_integration(monkeypatch)
     resolver = (REPO_ROOT / "scripts/prepare.sh").read_text()
 
-    assert f"COMMIT_HASH=${{MEGATRON_COMMIT:-{integration.SUPPORTED_MEGATRON_COMMIT}}}" in resolver
+    assert f"COMMIT_HASH=${{MEGATRON_COMMIT:-{integration.DEFAULT_MEGATRON_COMMIT}}}" in resolver
+    assert integration.SUPPORTED_MEGATRON_COMMIT in (REPO_ROOT / "README.md").read_text()
     assert "https://github.com/NVIDIA/Megatron-LM.git" in resolver
     assert "gitlab" not in resolver.lower()
     assert "git -c protocol.version=1 clone" in resolver
@@ -547,3 +641,36 @@ def test_native_fp8_skips_checkpoint_gc(monkeypatch: pytest.MonkeyPatch) -> None
     assert calls.args.fp8 is True
     calls.training_module.gc.collect()
     assert calls.gc_collect == 1
+
+
+@pytest.mark.parametrize("options", [{"ckpt_format": "torch"}, {"adapter_key_filter": object()}])
+def test_training_save_rejects_unsupported_checkpoint_options(monkeypatch: pytest.MonkeyPatch, options: dict[str, Any]) -> None:
+    _, calls = _load_integration(monkeypatch)
+
+    with pytest.raises(NotImplementedError, match="full torch_dist checkpoints"):
+        calls.training_module.save_checkpoint(10, "model", "optimizer", "scheduler", 123, **options)
+
+    assert calls.native_saves == []
+
+
+@pytest.mark.parametrize("legacy_checkpoint_api", [False, True])
+def test_training_save_binds_both_megatron_positional_apis(monkeypatch: pytest.MonkeyPatch, legacy_checkpoint_api: bool) -> None:
+    _, calls = _load_integration(monkeypatch, legacy_checkpoint_api=legacy_checkpoint_api)
+
+    result = calls.training_module.save_checkpoint(
+        10, "model", "optimizer", "scheduler", 123, None, None, None, None, None, None,
+        False, "iterator", None, False, "tp", "pp", "dp-cp", "dp", "dp-gtp-remat", "edp", "grid.", "cp",
+    )
+
+    assert result == "native"
+    (save_args,), kwargs = calls.native_saves[0]
+    assert kwargs == {}
+    assert save_args.train_data_iterator == "iterator"
+    assert save_args.tp_group == "tp"
+    assert save_args.pp_group == "pp"
+    assert save_args.dp_cp_group == "dp-cp"
+    assert save_args.dp_group == "dp"
+    assert save_args.dp_gtp_remat_group == "dp-gtp-remat"
+    assert save_args.rng_state_key_prefix == "grid."
+    assert save_args.cp_group == "cp"
+    assert save_args.on_saved is None
