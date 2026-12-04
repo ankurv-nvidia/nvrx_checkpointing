@@ -18,6 +18,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import pickle
 from itertools import product
 from typing import TYPE_CHECKING
 
@@ -111,6 +112,42 @@ def test_smoke_single_float32_tensor_dcp_load(tmp_path) -> None:
     loaded = {fqn: torch.zeros_like(t) for fqn, t in state_dict.items()}
     dcp.load(loaded, checkpoint_id=str(tmp_path))
 
+    assert torch.equal(loaded["weight"], state_dict["weight"])
+
+
+def test_native_metadata_supports_restricted_layout_loading(tmp_path: Path) -> None:
+    allowed = {
+        ("torch", "Size"),
+        ("torch", "float32"),
+        ("torch.serialization", "_get_layout"),
+        ("torch.distributed.checkpoint.filesystem", "_StorageInfo"),
+        *{
+            ("torch.distributed.checkpoint.metadata", name)
+            for name in (
+                "Metadata", "TensorStorageMetadata", "TensorProperties", "ChunkStorageMetadata", "MetadataIndex", "_MEM_FORMAT_ENCODING",
+            )
+        },
+    }
+
+    class MetadataUnpickler(pickle.Unpickler):
+        def find_class(self, module: str, name: str) -> object:
+            if (module, name) not in allowed:
+                raise pickle.UnpicklingError(f"Disallowed metadata global: {module}.{name}")
+            return super().find_class(module, name)
+
+    state_dict = {"weight": torch.arange(12, dtype=torch.float32).reshape(3, 4)}
+    _write_single_rank(tmp_path, state_dict)
+
+    with pytest.raises(pickle.UnpicklingError, match=r"torch\.strided"):
+        MetadataUnpickler(io.BytesIO(b"ctorch\nstrided\n.")).load()
+    with (tmp_path / ".metadata").open("rb") as stream:
+        metadata = MetadataUnpickler(stream).load()
+
+    properties = metadata.state_dict_metadata["weight"].properties
+    assert properties == TensorProperties.create_from_tensor(state_dict["weight"])
+    assert properties.layout == torch.strided
+    loaded = {"weight": torch.zeros_like(state_dict["weight"])}
+    dcp.load(loaded, checkpoint_id=tmp_path)
     assert torch.equal(loaded["weight"], state_dict["weight"])
 
 
