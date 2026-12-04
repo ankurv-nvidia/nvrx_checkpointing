@@ -466,7 +466,26 @@ PY
         patch --batch --force --fuzz=0 --reverse --dry-run -p1 -d "${FLA_PACKAGE_ROOT}" < "${fla_patch}"
     fi
     if [[ -f "${MEGATRON_ROOT}/docker/common/triton_block_ptr_compat.py" ]]; then
-        TRITON_LANGUAGE_DIR=$(python -c 'import pathlib, triton.language; print(pathlib.Path(triton.language.__file__).parent)')
+        TRITON_LANGUAGE_DIR=$(python - <<'PY'
+from pathlib import Path
+import shutil
+import sysconfig
+
+import triton
+
+source = Path(triton.__file__).parent
+package = Path(sysconfig.get_path("purelib")) / "triton"
+if package.resolve() != source.resolve():
+    package.mkdir(exist_ok=True)
+    for entry in source.iterdir():
+        target = package / entry.name
+        if entry.name == "language":
+            shutil.copytree(entry, target, ignore=shutil.ignore_patterns("__pycache__"))
+        elif entry.name != "__pycache__" and not target.exists() and not target.is_symlink():
+            target.symlink_to(entry)
+print(package / "language")
+PY
+)
         install -m 0644 "${MEGATRON_ROOT}/docker/common/triton_block_ptr_compat.py" "${TRITON_LANGUAGE_DIR}/_megatron_block_ptr_compat.py"
         if ! grep -q '^from \. import _megatron_block_ptr_compat$' "${TRITON_LANGUAGE_DIR}/__init__.py"; then
             printf '\nfrom . import _megatron_block_ptr_compat\n' >> "${TRITON_LANGUAGE_DIR}/__init__.py"
