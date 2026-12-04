@@ -26,7 +26,7 @@ python3 -m pip install \
   "nvrx-checkpointing==VERSION"
 ```
 
-CI uses public Megatron-LM commit `079f1d4add961c17411f784c8e5cdc4e8c66f641`.
+CI uses public Megatron-LM commit `6d5437d10c0019f8084974eb495f7d56f9fe0859`.
 For production runs on `16251ac1221f4814cd39350def05cefa3c36734a`, use that
 checkout or set `MEGATRON_COMMIT=16251ac1221f4814cd39350def05cefa3c36734a`
 when running `scripts/prepare.sh`. Install `nvrx_checkpointing` in the

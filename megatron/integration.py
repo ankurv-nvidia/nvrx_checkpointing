@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 SUPPORTED_MEGATRON_COMMIT = "16251ac1221f4814cd39350def05cefa3c36734a"
-DEFAULT_MEGATRON_COMMIT = "079f1d4add961c17411f784c8e5cdc4e8c66f641"
+DEFAULT_MEGATRON_COMMIT = "6d5437d10c0019f8084974eb495f7d56f9fe0859"
 
 _NATIVE_SAVE_MARKER = "_nvrx_checkpointing_native_save_installed"
 _NATIVE_ASYNC_MARKER = "_nvrx_checkpointing_native_async_installed"

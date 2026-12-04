@@ -51,7 +51,7 @@ function clone_megatron {
 # Checks out the pinned Megatron-LM commit in the given directory and prints its path.
 function megatron_root {
     set +x
-    COMMIT_HASH=${MEGATRON_COMMIT:-079f1d4add961c17411f784c8e5cdc4e8c66f641}
+    COMMIT_HASH=${MEGATRON_COMMIT:-6d5437d10c0019f8084974eb495f7d56f9fe0859}
     MEGATRON_REPO_URL=${MEGATRON_REPO_URL:-https://github.com/NVIDIA/Megatron-LM.git}
     echo "MEGATRON_REPO_URL=${MEGATRON_REPO_URL}" >&2
     MEGATRON_ROOT=${1:-${MEGATRON_ROOT:-${REPO_ROOT}/../nvrx-megatron-lm}}
