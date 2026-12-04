@@ -152,6 +152,9 @@ def _install_save_wrapper() -> None:
 
 def install() -> None:
     """Install native checkpointing into the current Megatron process."""
+    from .optimizer_compat import install as install_optimizer_compat
+
+    install_optimizer_compat()
     _install_async_queue_bindings()
     _install_load_registration()
     _install_save_wrapper()
