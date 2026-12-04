@@ -98,7 +98,6 @@ def _run(env: dict[str, str], script: str) -> None:
                     process.kill()
 
 
-@pytest.mark.parametrize("daemon_env", ["outproc"], indirect=True)
 def test_clean_release_has_no_shutdown_grace(daemon_env: dict[str, str]) -> None:
     _run(
         daemon_env,
@@ -117,7 +116,6 @@ def test_global_root_is_closed_at_interpreter_exit(daemon_env: dict[str, str]) -
     _run(daemon_env, "ROOT = create()")
 
 
-@pytest.mark.parametrize("daemon_env", ["outproc"], indirect=True)
 def test_destructor_finishes_async_cpu_save(daemon_env: dict[str, str], tmp_path: Path) -> None:
     destination = tmp_path / "checkpoint"
     _run(
@@ -143,7 +141,6 @@ def test_destructor_finishes_async_cpu_save(daemon_env: dict[str, str], tmp_path
     assert re.search(r"\[PERF\] Snapshot=1 Durable ranks=1 \| Time\(us\): activate_to_durable_us=\d+", logs)
 
 
-@pytest.mark.parametrize("daemon_env", ["outproc"], indirect=True)
 @pytest.mark.parametrize("local_collector", [False, True], ids=["file", "local-collector"])
 def test_telemetry_is_flushed_before_shutdown(daemon_env: dict[str, str], tmp_path: Path, local_collector: bool) -> None:
     destination = tmp_path / "telemetry.jsonl"

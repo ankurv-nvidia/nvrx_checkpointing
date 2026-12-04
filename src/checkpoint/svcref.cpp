@@ -321,6 +321,18 @@ void SvcRef::SvrReleaseRemoteProcRef_(std::string_view const& /* peer */, uint64
     INFO("Service reference released by peer={}", released->peer);
 }
 
+void SvcRef::SvrReleaseLocalProcRefs(uint64_t pid)
+{
+    auto&  self     = Instance_();
+    size_t released = 0;
+    {
+        std::scoped_lock lock(self._mutex);
+        released = std::erase_if(self._localProcSrv, [pid](auto const& ref) { return ref->pid == pid; });
+    }
+    self._changed.notify_all();
+    if (released != 0) { INFO("Released {} service reference(s) held by exiting pid={}", released, pid); }
+}
+
 uint64_t SvcRef::CurrentPid()
 { return static_cast<uint64_t>(boost::process::v2::current_pid()); }
 

@@ -385,6 +385,16 @@ int RunPlanner(uint32_t peerCount)
     while (true) { std::this_thread::sleep_for(1h); }
 }
 
+int RunLeakedRoot(std::filesystem::path const& directory)
+{
+    // The leaked root keeps its reference on the hosted service through exit.
+    auto* const rank = MakeRank(0, 1, 1, {fmt::format("localhost:{}", BasePort)}).release();
+    SaveRank(*rank, directory);
+    WaitForCkptFinalize(0, 1);
+    Emit("LEAKED");
+    return EXIT_SUCCESS;
+}
+
 std::map<std::string, std::string> Environment(std::filesystem::path const& directory)
 {
     return {
@@ -421,6 +431,7 @@ try
                        std::chrono::milliseconds{std::stol(std::string{args[5]})},
                        std::chrono::milliseconds{std::stol(std::string{args[6]})});
     }
+    if (args.size() == 2 && args[0] == "leaked") { return RunLeakedRoot(std::filesystem::path{args[1]}); }
     if (args.size() == 2 && args[0] == "planner") { return RunPlanner(static_cast<uint32_t>(std::stoul(std::string{args[1]}))); }
     if (args.size() == 4 && args[0] == "unwaited")
     {
@@ -479,6 +490,19 @@ TEST_CASE("a released process reference no longer counts and the release is idem
     CHECK(drained.wait_for(300ms) == std::future_status::timeout);
     SvcRef::SvrReleaseLocalProcRef(pid, token);
     SvcRef::SvrReleaseLocalProcRef(pid, token);
+    REQUIRE(drained.wait_for(5s) == std::future_status::ready);
+}
+
+TEST_CASE("an exiting host drops every reference its pid holds", "[reference][tier1]")
+{
+    ServiceTimings const timings;
+
+    auto const pid = SvcRef::CurrentPid();
+    REQUIRE(SvcRef::SvrAcquireLocalProcRef(pid) != 0);
+    REQUIRE(SvcRef::SvrAcquireLocalProcRef(pid) != 0);
+    auto drained = std::async(std::launch::async, [] { SvcRef::WaitUntilIdle(); });
+    CHECK(drained.wait_for(300ms) == std::future_status::timeout);
+    SvcRef::SvrReleaseLocalProcRefs(pid);
     REQUIRE(drained.wait_for(5s) == std::future_status::ready);
 }
 
@@ -689,6 +713,35 @@ TEST_CASE("an in-process coordinator does not wait on a peer that holds no refer
     {
         boost::interprocess::shared_memory_object::remove(fmt::format("checkpoint_request_1_{}", queue).c_str());
     }
+}
+
+TEST_CASE("an in-process host exits promptly while it still holds its own reference", "[reference][tier2]")
+{
+    if (ServiceAnswers(BasePort)) { SKIP("a checkpoint service already listens on the test port"); }
+    auto const   directory = TestDirectory("reference_leaked_root");
+    ChildProcess child({"leaked", directory.string()}, Environment(directory), directory / "child.stderr");
+    REQUIRE(child.WaitForLine("LEAKED", 60s));
+    auto const status = child.WaitForExit(30s);
+    REQUIRE(status.has_value());
+    CHECK(*status == EXIT_SUCCESS);
+    CHECK(std::filesystem::exists(directory / ".metadata"));
+}
+
+TEST_CASE("in-process hosts with telemetry enabled exit cleanly", "[reference][tier2]")
+{
+    if (ServiceAnswers(BasePort) || ServiceAnswers(BasePort + 1)) { SKIP("a checkpoint service already listens on a test port"); }
+    auto const directory   = TestDirectory("reference_inproc_telemetry");
+    auto       environment = Environment(directory);
+    environment.emplace("NATIVE_CKPT_OTEL_FILE", (directory / "otel.jsonl").string());
+    ChildProcess peer({"peer", "1", "2", "1", directory.string(), "1000", "0"}, environment, directory / "peer1.stderr");
+    ChildProcess coordinator({"peer", "0", "2", "1", directory.string(), "0", "0"}, environment, directory / "peer0.stderr");
+    auto const   coordinatorStatus = coordinator.WaitForExit(60s);
+    auto const   peerStatus        = peer.WaitForExit(60s);
+    REQUIRE(coordinatorStatus.has_value());
+    REQUIRE(peerStatus.has_value());
+    CHECK(*coordinatorStatus == EXIT_SUCCESS);
+    CHECK(*peerStatus == EXIT_SUCCESS);
+    CHECK(std::filesystem::exists(directory / "otel.jsonl"));
 }
 
 // NOLINTEND(readability-magic-numbers)

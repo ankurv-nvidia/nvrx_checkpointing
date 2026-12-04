@@ -47,8 +47,6 @@ struct Message
     enum class Type : uint8_t
     {
         Invalid,
-        Ping,
-        Shutdown,
 
         ActivateSession,
         FinalizeSession,    // Rendezvous with the mesh

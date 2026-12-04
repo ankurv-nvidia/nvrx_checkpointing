@@ -8,6 +8,7 @@ import os
 import resource
 import signal
 import socket
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,6 +20,8 @@ import ckpt_diag
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux core dump support")
 
 CoreEnvironment = tuple[ckpt_diag._CoreCapture, Path, Path]
 

@@ -695,6 +695,7 @@ static void FailPlanning(Session& session, std::string failure)
     session.asyncTasks.emplace_back(std::async(
         std::launch::async, [&session, message, coordinatorSvcRefIn = std::move(session.sessionState.coordinatorSvcRef)] mutable {
             // The reference ends with the task, not with the future that keeps the task's captures.
+            auto const         selfSvcRef        = SvcRef::AcquireInProc();
             auto const         coordinatorSvcRef = std::move(coordinatorSvcRefIn);
             std::ostringstream result;
             serdes::WriteBlobWithSize<uint32_t>(result, message);
