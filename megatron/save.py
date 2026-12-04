@@ -372,6 +372,7 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                         print_rank_0(
                             f"  [{_timestamp()}] scheduled an async checkpoint save at iteration {iteration:7d} to {args.save}",
                         )
+                del state_dict
         except Exception as error:
             diagnose_checkpoint_server_failure(error)
             print_rank_0(f"Error saving checkpoint at iteration {save_args.iteration}: {error}")

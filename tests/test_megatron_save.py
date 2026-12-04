@@ -12,6 +12,7 @@ import random
 import shutil
 import sys
 import threading
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -220,6 +221,57 @@ def retention(
         state_save=state_save,
     )
     wait()
+
+
+@pytest.mark.parametrize("async_save", [False, True])
+def test_save_releases_temporary_state_before_cuda_memory_check(
+    save: ModuleType,
+    retention: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    async_save: bool,
+) -> None:
+    retention.args.async_save = async_save
+    retention.args.save_retain_interval = None
+    padding_refs: list[weakref.ReferenceType[torch.Tensor]] = []
+    durability: Future[None] = Future()
+    request = save._PendingSave(durability)
+    events = []
+
+    def generate_state(*_args: object, **_kwargs: object) -> dict:
+        padding = torch.empty(384, dtype=torch.float32)
+        padding_refs.append(weakref.ref(padding))
+        return {"optimizer": {"padding": padding}}
+
+    def stage(state: dict, *_args: object, async_save: bool, **_kwargs: object) -> object | None:
+        assert padding_refs[0]() is state["optimizer"]["padding"]
+        events.append("staged")
+        if async_save:
+            save._pending = request
+            return request
+        durability.set_result(None)
+        return None
+
+    @contextmanager
+    def check_memory(_span: object) -> Generator[None]:
+        yield
+        assert padding_refs[0]() is None
+        assert durability.done() == (not async_save)
+        if async_save:
+            assert len(request.finalize_fns) == 1
+        events.append("memory_checked")
+
+    monkeypatch.setattr(save, "generate_state_dict", generate_state)
+    monkeypatch.setattr(save, "save_state_dict_checkpoint", stage)
+    monkeypatch.setattr(save, "assert_cuda_memory_unchanged", check_memory)
+
+    _save_iteration(save, 120)
+
+    assert events == ["staged", "memory_checked"]
+    if async_save:
+        assert retention.tracker.read_text() == "100"
+        durability.set_result(None)
+        save.maybe_finalize_async_save(blocking=True)
+    assert retention.tracker.read_text() == "120"
 
 
 @pytest.mark.parametrize("initialized", [True, False])
