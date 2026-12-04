@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import inspect
 import io
+import secrets
 import threading
 import time
 import warnings
@@ -56,6 +57,7 @@ _COMMON_STATE_PADDING = 512
 _COMMON_STATE_ALIGNMENT = 1024
 _USES_CHECKPOINT_CONFIG = "ckpt_format" in inspect.signature(_build_sharded_state_dict_metadata).parameters
 _root = None
+_session_id: int | None = None
 _sharded_object_capacities: dict[str, int] = {}
 
 
@@ -318,6 +320,18 @@ def maybe_finalize_async_save(blocking: bool = False, terminate: bool = False) -
         _executor = None
 
 
+def _get_session_id() -> int:
+    """Returns one launch session shared by all training ranks."""
+    global _session_id  # noqa: PLW0603
+    if _session_id is None:
+        world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+        session_ids = [secrets.randbelow((1 << 32) - 2) + 1 if world_size == 1 or torch.distributed.get_rank() == 0 else 0]
+        if world_size > 1:
+            torch.distributed.broadcast_object_list(session_ids, src=0)
+        _session_id = session_ids[0]
+    return _session_id
+
+
 def register_state_dict(state_dict: dict, iteration: int) -> checkpoint.model_state:
     """Register the current state dictionary on the process-global state tree."""
     global _root  # noqa: PLW0603
@@ -325,14 +339,10 @@ def register_state_dict(state_dict: dict, iteration: int) -> checkpoint.model_st
         rank = torch.distributed.get_rank()
         world_size = torch.distributed.get_world_size()
         ordered_peers = detect_peers(rank, world_size)
-        _root = checkpoint.model_state.create_root(0, rank, world_size, **ordered_peers.checkpoint_args())
+        _root = checkpoint.model_state.create_root(_get_session_id(), rank, world_size, **ordered_peers.checkpoint_args())
     with preserve_quantized_tensors():
         _root.register_state_dict(_prepare_registration_state_dict(state_dict, iteration))
     return _root
-
-
-# The writer and finalizer use the same fixed session.
-_SESSION_ID = 0
 
 
 def _timestamp() -> str:
@@ -552,7 +562,7 @@ def _save_checkpoint_impl(save_args: SaveCheckpointArgs, started_at_ns: int) -> 
             with _checkpoint_span("nvrx.checkpoint.cpp.wait_for_async_completion", iteration):
                 root.wait_for_async_completion()
             with _checkpoint_span("nvrx.checkpoint.enqueue_finalize", iteration):
-                checkpoint.wait_for_ckpt_finalize(_SESSION_ID, iteration)
+                checkpoint.wait_for_ckpt_finalize(_get_session_id(), iteration)
                 _publish_checkpoint(save_args, settings, checkpoint_dir, train_state_dict)
         else:
 
@@ -563,7 +573,7 @@ def _save_checkpoint_impl(save_args: SaveCheckpointArgs, started_at_ns: int) -> 
             with _checkpoint_span("nvrx.checkpoint.cpp.wait_for_async_completion", iteration):
                 root.wait_for_async_completion()
             with _checkpoint_span("nvrx.checkpoint.enqueue_finalize", iteration):
-                future = _get_executor().submit(checkpoint.wait_for_ckpt_finalize, _SESSION_ID, iteration)
+                future = _get_executor().submit(checkpoint.wait_for_ckpt_finalize, _get_session_id(), iteration)
                 _pending = _PendingSave(future, finalize_fn)
                 print_rank_0(
                     f"  [{_timestamp()}] scheduled an async checkpoint save at iteration {iteration:7d} to {settings.save}",
