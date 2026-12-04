@@ -45,6 +45,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -880,6 +881,117 @@ TEST_CASE("state serialization preserves opaque tensor storage sizes", "[state][
     std::memcpy(legacyBytes.data() + versionOffset, &legacyVersion, sizeof(legacyVersion));
     std::istringstream legacy(legacyBytes);
     CHECK_THROWS_AS(StateSerDes::Read(legacy), std::runtime_error);
+}
+
+TEST_CASE("state serialization preserves compact tensor stride metadata", "[state][tier1]")
+{
+    StateTree        tree(checkpoint::ipc::SessionId{19}, SingleRankTopo());
+    Tensor::Dim      shape;
+    Tensor::DimRange ranges;
+    for (size_t axis = 0; axis < Tensor::MaxDims; ++axis)
+    {
+        shape.push_back(1);
+        ranges.push_back({.begin = 0, .end = 1});
+    }
+    std::array<TensorShard, 4> shards{};
+    for (auto& shard : shards)
+    {
+        shard.rank          = Rank{0};
+        shard.snapshotDtype = Tensor::DType::Float32;
+        shard.storageSize   = sizeof(float);
+        shard.sharddim      = ranges;
+        shard.device        = DeviceId{"cpu"};
+    }
+    for (size_t index = 1; index < shards.size(); ++index)
+    {
+        shards[index].propertiesStateSize = TensorShard::Torch215CompatWithOptStrides;
+    }
+    shards[2].SetStrides({});
+    CHECK(shards[2] == shards[1]);
+    CHECK(std::memcmp(&shards[2], &shards[1], sizeof(TensorShard)) == 0);
+    Tensor::Dim                                 wideStrides;
+    std::array<uint64_t, Tensor::MaxDims> const expectedStrides{0, uint64_t{1} << 40, (uint64_t{1} << 63) - 1, 17};
+    for (auto const stride : expectedStrides) { wideStrides.push_back(stride); }
+    shards[3].SetStrides(wideStrides);
+    for (size_t index = 0; index < shards.size(); ++index)
+    {
+        DTensor tensor(Tensor::DType::Float32, shape);
+        tensor.AddShard(shards[index]);
+        tree.AddChild(StateNode::Handle::Root, fmt::format("weight{}", index)).data = std::move(tensor);
+    }
+    AddShardedTensorLeaf(tree, "tail", Tensor::DType::Int8, {3}, Rank{0}, 29);
+
+    std::stringstream stream;
+    StateSerDes::Write(stream, tree, StateNode::Handle::Root);
+    auto const restored = StateSerDes::Read(stream);
+    for (size_t index = 0; index < shards.size(); ++index)
+    {
+        auto const  name   = fmt::format("weight{}", index);
+        auto const& tensor = std::get<DTensor>(restored->GetNode(restored->FindNodeByFQN(name)).data);
+        REQUIRE(tensor.shards.size() == 1);
+        auto const& shard = *tensor.shards.begin();
+        CHECK(shard == shards[index]);
+        CHECK(shard.propertiesStateSize == (index == 0 ? TensorShard::Torch214Compat : TensorShard::Torch215CompatWithOptStrides));
+        CHECK(shard.numStrides == (index == 3 ? Tensor::MaxDims : 0));
+        CHECK(shard.GetStrides().size() == (index == 3 ? Tensor::MaxDims : 0));
+        if (index == 3) { CHECK(std::ranges::equal(shard.GetStrides(), expectedStrides)); }
+    }
+    CHECK(std::get<DTensor>(restored->GetNode(restored->FindNodeByFQN("tail")).data)
+          == std::get<DTensor>(tree.GetNode(tree.FindNodeByFQN("tail")).data));
+    CHECK(stream.peek() == std::char_traits<char>::eof());
+}
+
+TEST_CASE("compact tensor strides clear unused values", "[state][tier1]")
+{
+    Tensor::Dim wideStrides;
+    for (auto const stride : std::array<uint64_t, Tensor::MaxDims>{11, 22, 33, 44}) { wideStrides.push_back(stride); }
+    Tensor::Dim shortStrides;
+    shortStrides.push_back(uint64_t{1} << 40);
+
+    TensorShard reused;
+    reused.SetStrides(wideStrides);
+    reused.SetStrides(shortStrides);
+    TensorShard fresh;
+    fresh.SetStrides(shortStrides);
+    CHECK(reused == fresh);
+    CHECK(std::memcmp(&reused, &fresh, sizeof(reused)) == 0);
+    REQUIRE(reused.GetStrides().size() == 1);
+    CHECK(reused.GetStrides()[0] == (uint64_t{1} << 40));
+
+    reused.SetStrides({});
+    CHECK(reused.numStrides == 0);
+    CHECK(reused.GetStrides().empty());
+    TensorShard empty;
+    CHECK(reused == empty);
+    CHECK(std::memcmp(&reused, &empty, sizeof(reused)) == 0);
+    reused.SetStrides(wideStrides);
+    reused.SetStrides({});
+    CHECK(reused.numStrides == 0);
+    CHECK(reused.GetStrides().empty());
+    CHECK(reused == empty);
+    CHECK(std::memcmp(&reused, &empty, sizeof(reused)) == 0);
+}
+
+TEST_CASE("state serialization rejects an invalid compact stride count", "[state][tier1]")
+{
+    StateTree tree(checkpoint::ipc::SessionId{20}, SingleRankTopo());
+    AddShardedTensorLeaf(tree, "weight", Tensor::DType::Float32, {2}, Rank{0}, 0x1122334455667788);
+    auto const& tensor  = std::get<DTensor>(tree.GetNode(tree.FindNodeByFQN("weight")).data);
+    auto const& shard   = *tensor.shards.begin();
+    auto        invalid = shard;
+    invalid.numStrides  = static_cast<uint8_t>(Tensor::MaxDims + 1);
+    CHECK_THROWS_AS(invalid.GetStrides(), std::length_error);
+    CHECK_THROWS_AS(invalid.AssertShardIsValid(tensor.fulldim), std::length_error);
+
+    std::stringstream stream;
+    StateSerDes::Write(stream, tree, StateNode::Handle::Root);
+    auto       bytes  = stream.str();
+    auto const record = std::string(reinterpret_cast<char const*>(&shard), sizeof(shard));
+    auto const offset = bytes.find(record);
+    REQUIRE(offset != std::string::npos);
+    bytes[offset + offsetof(TensorShard, numStrides)] = static_cast<char>(Tensor::MaxDims + 1);
+    std::istringstream corrupted(bytes);
+    CHECK_THROWS_AS(StateSerDes::Read(corrupted), std::length_error);
 }
 
 TEST_CASE("registry fixture resizes native tensor storage", "[state][fixture][tier1]")

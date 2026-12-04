@@ -11,7 +11,6 @@ CMakeUserPresets.json
 __pycache__
 *.egg-info
 *venv
-checkpoint_server
-*.so
 CLAUDE.local.md
+*mcp.json
 /ci/

@@ -5,6 +5,7 @@
 #include <fmt/ranges.h>
 #include <fmt/std.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <numeric>
 #include <ranges>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -169,7 +171,9 @@ template <> struct std::hash<DeviceId>
 
 struct TensorShard
 {
-    static constexpr size_t MaxDims = 4;
+    static constexpr size_t  MaxDims                      = 4;
+    static constexpr uint8_t Torch214Compat               = 5;
+    static constexpr uint8_t Torch215CompatWithOptStrides = 6;
 
     struct Range
     {
@@ -190,14 +194,30 @@ struct TensorShard
     using Dim      = std::inplace_vector<uint64_t, MaxDims>;
     using DimRange = std::inplace_vector<Range, MaxDims>;
 
-    Rank                   rank{Rank::Invalid};
-    DType                  snapshotDtype{DType::Invalid};
-    std::array<uint8_t, 3> padding{};    // to avoid Uninitialized memory-reads in valgrind
-    uint64_t               handle{};
-    uint64_t               storageSize{};
-    DimRange               sharddim;
+    Rank     rank{Rank::Invalid};
+    DType    snapshotDtype{DType::Invalid};
+    uint8_t  propertiesStateSize{Torch214Compat};
+    uint8_t  numStrides{};
+    uint8_t  padding{};
+    uint64_t handle{};
+    uint64_t storageSize{};
+    DimRange sharddim;
 
-    DeviceId device;    // Only for snapshotting. Try to avoid using it
+    DeviceId                      device;    // Only for snapshotting. Try to avoid using it
+    std::array<uint64_t, MaxDims> strides{};
+
+    [[nodiscard]] std::span<uint64_t const> GetStrides() const
+    {
+        if (numStrides > MaxDims) { throw std::length_error("Tensor stride count exceeds capacity"); }
+        return std::span{strides}.first(numStrides);
+    }
+
+    void SetStrides(Dim const& values)
+    {
+        strides    = {};
+        numStrides = static_cast<uint8_t>(values.size());
+        std::ranges::copy(values, strides.begin());
+    }
 
     bool operator==(TensorShard const& other) const = default;
 
@@ -214,6 +234,7 @@ struct TensorShard
     {
         (void)sharddim.size();
         (void)fulldim.size();
+        (void)GetStrides();
 #ifdef TENSOR_SHARD_ASSERTION_ENABLED
         for (size_t dim = 0; dim < sharddim.size(); ++dim)
         {
@@ -409,7 +430,7 @@ static_assert(sizeof(Tensor::Range) == 16);
 static_assert(sizeof(Tensor::Dim) == 40);
 static_assert(sizeof(Tensor::DimRange) == 72);
 static_assert(sizeof(Tensor) == 72);
-static_assert(sizeof(TensorShard) == 104);
+static_assert(sizeof(TensorShard) == 136);
 // NOLINTEND(readability-magic-numbers)
 static_assert(std::is_trivially_copyable_v<DeviceId>);
 static_assert(std::is_trivially_copyable_v<DType>);

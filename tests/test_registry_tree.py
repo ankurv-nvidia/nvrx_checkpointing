@@ -105,6 +105,28 @@ def _blob_payload(payload: object, version: int) -> bytes:
     return struct.pack(f"<I{len(replicas)}IQQ", len(replicas), *replicas, 0, storage_size)
 
 
+def _shard_payload(shard: tuple, dtype: int, handle: int, version: int, strides: tuple[int, ...] | None) -> bytes:
+    rank, ranges, storage_size, device, device_index = shard
+    strided = strides is not None
+    values = strides if strided else ()
+    if version >= 7:
+        out = struct.pack("<IBBBxQQ", rank, dtype, 6 if strided else 5, len(values), handle, storage_size)
+    elif version >= 6:
+        out = struct.pack("<IBBBxQQ", rank, dtype, 6 if strided else 5, len(values) + 1 if strided else 0, handle, storage_size)
+    elif version >= 5:
+        out = struct.pack("<IBBBBQQ", rank, dtype, 6 if strided else 5, strided, len(values), handle, storage_size)
+    elif version >= 4:
+        out = struct.pack("<IBBBxQQ", rank, dtype, 6 if strided else 5, strided, handle, storage_size)
+    else:
+        out = struct.pack("<I4xQQ", rank, handle, storage_size)
+    out += _ranges(ranges) + struct.pack("<4sI", device, device_index)
+    if version >= 5:
+        out += struct.pack("<4Q", *values, *(0 for _ in range(4 - len(values))))
+    elif version >= 4:
+        out += _dim(values)
+    return out
+
+
 class _Tree:
     """Serializes a hand-built state tree the way the checkpoint daemon does."""
 
@@ -138,7 +160,7 @@ class _Tree:
     def removed(self) -> None:
         self.nodes.append([_REMOVED, _REMOVED, "", 0, None])
 
-    def write(self, path: Path, version: int = 1) -> None:
+    def write(self, path: Path, version: int = 1, *, tensor_strides: tuple[int, ...] | None = None) -> None:
         out = bytearray(struct.pack("<IIIII", self.session_id, self.rank, self.world, 2, 1))
         out += struct.pack("<I", len(_PEER)) + _PEER.encode()
         if version >= 2:
@@ -146,7 +168,7 @@ class _Tree:
         out += struct.pack("<I", len(self.nodes))
         for handle, parent, name, kind, payload in self.nodes:
             if version >= 3 and kind == _TENSOR:
-                raise ValueError("registry version 3 contains distributed tensors")
+                raise ValueError(f"registry version {version} contains distributed tensors")
             wire_kind = kind - 1 if version >= 3 and kind >= _DTENSOR else kind
             out += struct.pack("<BBHII", wire_kind, len(name), 0, handle, parent) + name.encode()
             if kind == _DICT:
@@ -162,9 +184,9 @@ class _Tree:
             elif kind in {_DTENSOR, _FIXED_BLOB}:
                 dtype, fulldim, shards = payload
                 out += struct.pack("<IB", len(shards), dtype) + _dim(fulldim)
-                for shard_index, (rank, ranges, storage_size, device, device_index) in enumerate(shards):
-                    out += struct.pack("<I4xQQ", rank, 0x100000 + (handle << 8) + shard_index, storage_size)
-                    out += _ranges(ranges) + struct.pack("<4sI", device, device_index)
+                for shard_index, shard in enumerate(shards):
+                    shard_handle = 0x100000 + (handle << 8) + shard_index
+                    out += _shard_payload(shard, dtype, shard_handle, version, tensor_strides if kind == _DTENSOR else None)
         path.write_bytes(bytes(out))
 
 
@@ -414,7 +436,7 @@ def test_script_runs_without_torch_or_numpy(tmp_path: Path) -> None:
     assert output.read_text(encoding="utf-8").startswith("<!DOCTYPE html>")
 
 
-@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("version", [2, 3, 4, 5, 6, 7])
 def test_metadata_registries_retain_blob_sizes_and_replica_ranks(tmp_path: Path, version: int) -> None:
     tree = _Tree(0)
     shards = [(rank, [(offset, offset + 1)], size, b"cpu\0", 0) for offset, size in ((0, 3), (1, 5)) for rank in (0, 1)]
@@ -465,8 +487,100 @@ def test_metadata_counts_local_membership_without_replica_hints(
     assert {rank: value[0] for rank, value in leaves["payload"].ranks.items()} == dict.fromkeys(expected_ranks, 17)
 
 
+@pytest.mark.parametrize("version", [4, 5, 6, 7])
+@pytest.mark.parametrize(
+    ("shape", "strides"),
+    [
+        ((1,), None),
+        ((1,), ()),
+        ((1,), (1 << 40,)),
+        ((2, 3), (3, 1)),
+        ((1, 1, 1), (1 << 40, 1 << 48, 0)),
+        ((1, 1, 1, 1), (1 << 40, 1 << 48, 1 << 32, (1 << 63) - 1)),
+    ],
+)
+def test_strided_shards_preserve_following_registry_entries(
+    tmp_path: Path, version: int, shape: tuple[int, ...], strides: tuple[int, ...] | None,
+) -> None:
+    tree = _Tree(0)
+    ranges = [(0, size) for size in shape]
+    storage_size = math.prod(shape) * 4
+    tree.add("weight", _DTENSOR, (_F32, shape, [(0, ranges, storage_size, b"cpu\0", 0)]))
+    tree.add("iteration", _SCALAR, ((_INT64_BITS, 17), (0,)))
+    path = tmp_path / "registry.0.bin"
+    tree.write(path, version=version, tensor_strides=strides)
+
+    parsed = registry_tree.read_registry(path)
+    assert parsed.trailing == 0
+    entries = {parsed.names[handle]: value for handle, _kind, value in parsed.entries}
+    assert entries["weight"].shards[0].ranges == tuple(ranges)
+    assert entries["weight"].shards[0].storage_size == storage_size
+    assert entries["iteration"].value == (_INT64_BITS, 17)
+    assert entries["iteration"].replicas == (0,)
+
+
+@pytest.mark.parametrize("version", [5, 6, 7])
+def test_compact_shards_remove_eight_wire_bytes_per_shard(tmp_path: Path, version: int) -> None:
+    tree = _Tree(0)
+    shards = [(rank, [(0, 1)], 4, b"cpu\0", 0) for rank in (0, 1)]
+    tree.add("weight", _DTENSOR, (_F32, (1,), shards))
+    tree.add("object", _FIXED_BLOB, (5, (1,), shards))
+    legacy = tmp_path / "registry-v4.bin"
+    compact = tmp_path / f"registry-v{version}.bin"
+    tree.write(legacy, version=4, tensor_strides=(1 << 40,))
+    tree.write(compact, version=version, tensor_strides=(1 << 40,))
+
+    assert len(legacy.read_bytes()) - len(compact.read_bytes()) == 4 * 8
+    before = registry_tree.read_registry(legacy)
+    after = registry_tree.read_registry(compact)
+    assert before.entries == after.entries
+    assert before.trailing == after.trailing == 0
+
+
+@pytest.mark.parametrize("count", [5, 255])
+def test_compact_shards_reject_invalid_stride_count(tmp_path: Path, count: int) -> None:
+    tree = _Tree(0)
+    tree.add("weight", _DTENSOR, (_F32, (1,), [(0, [(0, 1)], 4, b"cpu\0", 0)]))
+    path = tmp_path / "registry.0.bin"
+    tree.write(path, version=5, tensor_strides=(1,))
+    raw = bytearray(path.read_bytes())
+    prefix = struct.pack("<IBBBBQQ", 0, _F32, 6, 1, 1, 0x100100, 4)
+    raw[raw.index(prefix) + 7] = count
+
+    with pytest.raises(ValueError, match=f"dimension count {count} exceeds 4"):
+        registry_tree.read_registry(path, data=bytes(raw))
+
+
+@pytest.mark.parametrize("state", [6, 255])
+def test_shards_reject_invalid_stride_state(tmp_path: Path, state: int) -> None:
+    tree = _Tree(0)
+    tree.add("weight", _DTENSOR, (_F32, (1,), [(0, [(0, 1)], 4, b"cpu\0", 0)]))
+    path = tmp_path / "registry.0.bin"
+    tree.write(path, version=6, tensor_strides=(1,))
+    raw = bytearray(path.read_bytes())
+    prefix = struct.pack("<IBBBxQQ", 0, _F32, 6, 2, 0x100100, 4)
+    raw[raw.index(prefix) + 6] = state
+
+    with pytest.raises(ValueError, match=f"stride state {state} exceeds 5"):
+        registry_tree.read_registry(path, data=bytes(raw))
+
+
+@pytest.mark.parametrize("count", [5, 255])
+def test_counted_shards_reject_invalid_stride_count(tmp_path: Path, count: int) -> None:
+    tree = _Tree(0)
+    tree.add("weight", _DTENSOR, (_F32, (1,), [(0, [(0, 1)], 4, b"cpu\0", 0)]))
+    path = tmp_path / "registry.0.bin"
+    tree.write(path, version=7, tensor_strides=(1,))
+    raw = bytearray(path.read_bytes())
+    prefix = struct.pack("<IBBBxQQ", 0, _F32, 6, 1, 0x100100, 4)
+    raw[raw.index(prefix) + 6] = count
+
+    with pytest.raises(ValueError, match=f"dimension count {count} exceeds 4"):
+        registry_tree.read_registry(path, data=bytes(raw))
+
+
 def test_registry_reader_rejects_unknown_metadata_version(tmp_path: Path) -> None:
     path = tmp_path / "registry.global.bin"
-    _Tree(0).write(path, version=4)
-    with pytest.raises(ValueError, match="unsupported registry version 4"):
+    _Tree(0).write(path, version=8)
+    with pytest.raises(ValueError, match="unsupported registry version 8"):
         registry_tree.read_registry(path)

@@ -26,8 +26,4 @@
 *.jpeg diff=image
 *.png diff=image
 
-# The CI checkpoint baselines are xz-compressed text. Decompress them for
-# `git diff`/`git show` so baseline updates stay reviewable. One-time opt-in:
-#   git config diff.xztext.textconv 'xz -dcq'
-metadata/**/reference.metadata.info.xz diff=xztext
-cmake/vcpkg-ports/opentelemetry-cpp23/*.patch whitespace=-trailing-space
+*.patch whitespace=-trailing-space

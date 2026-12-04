@@ -222,8 +222,28 @@ def test_bare_nvfp4_registration_reads_raw_components(fp4_dtype: object) -> None
 
 @pytest.mark.integration
 @_REQUIRES_CHECKPOINT_SERVER
-@pytest.mark.parametrize("storage_type", ["fp8", "mxfp8", "nvfp4"])
-def test_cpu_quantized_snapshot_dequantizes_during_dcp_write(tmp_path: Path, storage_type: str) -> None:
+@pytest.mark.parametrize(
+    ("storage_type", "scale_bound", "scale_dtype", "layout"),
+    [
+        pytest.param("fp8", None, None, (False, False), id="fp8"),
+        pytest.param("mxfp8", None, None, (False, False), id="mxfp8"),
+        pytest.param("nvfp4", None, None, (False, False), id="nvfp4-legacy"),
+        pytest.param("nvfp4", 0, _FP8DType(), (False, False), id="nvfp4-default-bound"),
+        pytest.param("nvfp4", 0, _NumericFP8DType(), (True, False), id="nvfp4-default-bound-swizzled"),
+        pytest.param("nvfp4", 0, _FP8DType(), (False, True), id="nvfp4-default-bound-row-scaled"),
+        pytest.param("nvfp4", 0, _NumericFP8DType(), (True, True), id="nvfp4-default-bound-swizzled-row-scaled"),
+        pytest.param("nvfp4", 448, _FP8DType(), (False, False), id="nvfp4-bound-448"),
+        pytest.param("nvfp4", 256, _NumericFP8DType(), (False, False), id="nvfp4-bound-256"),
+    ],
+)
+def test_cpu_quantized_snapshot_dequantizes_during_dcp_write(
+    tmp_path: Path,
+    storage_type: str,
+    scale_bound: int | None,
+    scale_dtype: object,
+    layout: tuple[bool, bool],
+) -> None:
+    swizzled, row_scaled = layout
     if storage_type == "fp8":
         tensor = _FakeFP8Tensor((128, 512))
         tensor._data = torch.full((128, 512), 0x38, dtype=torch.uint8)
@@ -238,12 +258,15 @@ def test_cpu_quantized_snapshot_dequantizes_during_dcp_write(tmp_path: Path, sto
         tensor = _FakeNVFP4Tensor((128, 512))
         tensor._rowwise_data = torch.full((128, 256), 0x22, dtype=torch.uint8)
         tensor._rowwise_scale_inv = torch.full((128, 32), 0x38, dtype=torch.uint8)
-        tensor._amax_rowwise = torch.tensor([2688.0], dtype=torch.float32)
+        tensor._amax_rowwise = torch.full((128 if row_scaled else 1,), 6.0 * (scale_bound or 448), dtype=torch.float32)
         tensor._fp4_dtype = _FP4DType()
-        tensor._row_scaled_nvfp4 = False
-        tensor._nvfp4_e4m3_max = 448
+        tensor._row_scaled_nvfp4 = row_scaled
+        if scale_bound is not None:
+            tensor._nvfp4_e4m3_max = scale_bound
+        if scale_dtype is not None:
+            tensor._scale_dtype = scale_dtype
     if storage_type != "fp8":
-        tensor._with_gemm_swizzled_scales = False
+        tensor._with_gemm_swizzled_scales = swizzled
 
     root = _create_root()
     root.register_state_dict({"weight": tensor})
@@ -259,6 +282,37 @@ def test_cpu_quantized_snapshot_dequantizes_during_dcp_write(tmp_path: Path, sto
     loaded = {"weight": torch.zeros(tensor.shape, dtype=torch.bfloat16)}
     dcp.load(loaded, checkpoint_id=str(checkpoint_dir))
     torch.testing.assert_close(loaded["weight"], torch.ones_like(loaded["weight"]))
+
+
+@pytest.mark.parametrize(
+    ("scale_dtype", "scale_bound", "amax", "error"),
+    [
+        (_FP8DType(), 512, True, "unsupported _nvfp4_e4m3_max value: 512"),
+        ("DType.kFloat8UE5M3", 0, True, "unsupported scale dtype"),
+        (11, 0, True, "unsupported scale dtype"),
+        ("DType.kFloat8UE5M3", 448, True, "unsupported scale dtype"),
+        (_FP8DType(), 0, False, "missing rowwise data, scales, or amax"),
+    ],
+)
+def test_nvfp4_registration_rejects_unsupported_scale_metadata(
+    tmp_path: Path, scale_dtype: object, scale_bound: int, error: str, *, amax: bool
+) -> None:
+    tensor = _FakeNVFP4Tensor((128, 512))
+    tensor._rowwise_data = torch.full((128, 256), 0x22, dtype=torch.uint8)
+    tensor._rowwise_scale_inv = torch.full((128, 32), 0x38, dtype=torch.uint8)
+    tensor._amax_rowwise = torch.tensor([2688.0], dtype=torch.float32) if amax else None
+    tensor._fp4_dtype = _FP4DType()
+    tensor._scale_dtype = scale_dtype
+    tensor._with_gemm_swizzled_scales = False
+    tensor._row_scaled_nvfp4 = False
+    tensor._nvfp4_e4m3_max = scale_bound
+
+    root = _create_root()
+    with pytest.raises(RuntimeError, match=error):
+        root.register_state_dict({"weight": tensor})
+        root.finalize_registry()
+        root.save(1, tmp_path / "unsupported")
+        root.wait_for_async_completion()
 
 
 @pytest.mark.integration

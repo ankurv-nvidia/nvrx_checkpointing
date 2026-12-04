@@ -53,6 +53,7 @@ struct CachedTypes
     nb::object torchTensor;
     nb::object torchDtype;
     nb::object torchGenerator;
+    nb::object checkpointTensorProperties;
     nb::object localShardedTensor;
     nb::object localShardedTensorFactory;
     nb::object localShardedObject;
@@ -368,11 +369,22 @@ static auto ReadNVFP4Header(Tensor::DType& durableDtype, nb::handle pyobj, std::
     {
         throw std::runtime_error(fmt::format("NVFP4 tensor {} is missing rowwise data, scales, or amax", tensorName));
     }
+    if (HasAttr(pyobj, "_scale_dtype"))
+    {
+        auto const scaleDtype = ObjectString(pyobj.attr("_scale_dtype"));
+        if (scaleDtype != "7" && !scaleDtype.contains("kFloat8E4M3"))
+        {
+            throw std::runtime_error(fmt::format("NVFP4 tensor {} uses unsupported scale dtype {}", tensorName, scaleDtype));
+        }
+    }
 
     auto const e4m3Mode = [&] {
         if (!HasAttr(pyobj, "_nvfp4_e4m3_max")) { return checkpoint::quant::NVFP4E4M3Mode::ScaleBound448; }
         auto scaleBound = nb::cast<uint16_t>(pyobj.attr("_nvfp4_e4m3_max"));
-        if (scaleBound == 448u) { return checkpoint::quant::NVFP4E4M3Mode::ScaleBound448; }    // NOLINT(readability-magic-numbers)
+        if (scaleBound == 0u || scaleBound == 448u)    // NOLINT(readability-magic-numbers)
+        {
+            return checkpoint::quant::NVFP4E4M3Mode::ScaleBound448;
+        }
         if (scaleBound == 256u) { return checkpoint::quant::NVFP4E4M3Mode::ScaleBound256; }
         throw std::runtime_error(fmt::format("NVFP4 tensor {} has unsupported _nvfp4_e4m3_max value: {}", tensorName, scaleBound));
     }();
@@ -431,6 +443,7 @@ static CachedTypes const& CachedTypesGet()
             .torchTensor                  = torchModule.attr("Tensor"),
             .torchDtype                   = torchModule.attr("dtype"),
             .torchGenerator               = torchModule.attr("Generator"),
+            .checkpointTensorProperties   = nb::module_::import_("torch.distributed.checkpoint.metadata").attr("TensorProperties"),
             .localShardedTensor           = mappingModule.attr("ShardedTensor"),
             .localShardedTensorFactory    = mappingModule.attr("ShardedTensorFactory"),
             .localShardedObject           = mappingModule.attr("ShardedObject"),
@@ -489,9 +502,27 @@ static nb::object AddressableTensor(std::string_view name, nb::handle value)
     return owner;
 }
 
+static void ReadTensorProperties(TensorShard& shard, nb::handle tensor)
+{
+    auto properties = CachedTypesGet().checkpointTensorProperties.attr("create_from_tensor")(tensor);
+    auto state      = nb::cast<nb::tuple>(properties.attr("__getstate__")());
+    if (state.size() != TensorShard::Torch214Compat && state.size() != TensorShard::Torch215CompatWithOptStrides)
+    {
+        throw std::runtime_error(fmt::format("Unsupported tensor properties state size {}", state.size()));
+    }
+    shard.propertiesStateSize = static_cast<uint8_t>(state.size());
+    if (state.size() == TensorShard::Torch215CompatWithOptStrides && !state[TensorShard::Torch214Compat].is_none())
+    {
+        TensorShard::Dim strides;
+        for (auto stride : nb::cast<nb::tuple>(state[TensorShard::Torch214Compat])) { strides.push_back(nb::cast<uint64_t>(stride)); }
+        shard.SetStrides(strides);
+    }
+}
+
 static TensorState TensorStorageState(RankTopology const& topo, std::string_view name, nb::handle value)
 {
     TensorState state{.owner = nb::borrow<nb::object>(value)};
+    ReadTensorProperties(state.shard, value);
     state.shard.rank         = topo.rank;
     auto const snapshotDtype = DetectQuantDType(state.owner);
     if (snapshotDtype == Tensor::DType::FP8E4M3) { state.header = ReadFP8Header(state.meta.durableDtype, state.owner, name); }
@@ -723,6 +754,8 @@ static TensorState ShardedTensorState(RankTopology const& topo, nb::str& name, n
                                        localDimVal));
             }
         }
+        // Regular prepended axes use implicit contiguous layout in checkpoint metadata.
+        if (prependAxisNumValue != 0) { shard.SetStrides({}); }
     }();
 
     for (auto const& val : globalShape) { ds4tensor.fulldim.push_back(nb::cast<uint64_t>(val)); }
