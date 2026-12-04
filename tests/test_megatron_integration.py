@@ -115,7 +115,11 @@ def test_save_checkpoint_captures_entry_time_before_implementation() -> None:
     assert memory_checks == [True]
 
 
-def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, SimpleNamespace]:
+def _load_integration(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    safe_dcp_metadata: bool = False,
+) -> tuple[ModuleType, SimpleNamespace]:
     calls = SimpleNamespace(
         init=[],
         finalize=[],
@@ -189,6 +193,10 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
     megatron.__path__ = []
     megatron_core = ModuleType("megatron.core")
     megatron_core.__path__ = []
+    safe_globals = ModuleType("megatron.core.safe_globals")
+    if safe_dcp_metadata:
+        safe_globals.SafeDCPUnpickler = type("SafeDCPUnpickler", (), {"_SAFE_CLASSES": frozenset({("torch", "Size")})})
+    megatron_core.safe_globals = safe_globals
     dist_checkpointing = ModuleType("megatron.core.dist_checkpointing")
     dist_checkpointing.__path__ = []
     dict_utils = ModuleType("megatron.core.dist_checkpointing.dict_utils")
@@ -308,6 +316,7 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
         "megatron.core.dist_checkpointing": dist_checkpointing,
         "megatron.core.dist_checkpointing.dict_utils": dict_utils,
         "megatron.core.dist_checkpointing.mapping": mapping,
+        "megatron.core.safe_globals": safe_globals,
         "megatron.training": training_package,
         "megatron.training.initialize": initialize_module,
         "megatron.training.inprocess_restart": restart_module,
@@ -328,6 +337,7 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
     integration.install()
 
     calls.dist_checkpointing = dist_checkpointing
+    calls.safe_globals = safe_globals
     calls.sharded_tensor = ShardedTensor
     calls.initialize_module = initialize_module
     calls.restart_module = restart_module
@@ -492,6 +502,15 @@ def test_native_load_forwards_the_caller_arguments_unchanged(monkeypatch: pytest
     assert result == {"loaded": True}
     assert calls.public_loads == [(state, "/checkpoint", strategy, {"strict": "assume_ok_unexpected"})]
     assert calls.native_loads == []
+
+
+def test_native_dcp_metadata_registers_only_the_layout_constant(monkeypatch: pytest.MonkeyPatch) -> None:
+    integration, calls = _load_integration(monkeypatch, safe_dcp_metadata=True)
+    integration.install()
+
+    allowed = frozenset({("torch", "Size"), ("torch", "strided")})
+    observed = calls.safe_globals.SafeDCPUnpickler._SAFE_CLASSES  # noqa: SLF001
+    assert observed == allowed
 
 
 @pytest.mark.parametrize("as_keyword", [False, True])

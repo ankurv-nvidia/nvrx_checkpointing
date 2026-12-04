@@ -43,13 +43,16 @@ def _read_metadata_uncached(strategy: Any) -> None:
 
 def _install_load_registration() -> None:
     """Coordinate native registration around Megatron's checkpoint load."""
-    from megatron.core import dist_checkpointing  # type: ignore[import-not-found]
+    from megatron.core import dist_checkpointing, safe_globals  # type: ignore[import-not-found]
     from megatron.training import training as training_module  # type: ignore[import-not-found]
 
     if getattr(dist_checkpointing, _NATIVE_LOAD_MARKER, False):
         return
 
     from . import save as native_save
+
+    if (unpickler := getattr(safe_globals, "SafeDCPUnpickler", None)) is not None:
+        unpickler._SAFE_CLASSES |= {("torch", "strided")}  # noqa: SLF001
 
     original_load = dist_checkpointing.load
 
