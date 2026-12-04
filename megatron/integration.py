@@ -123,8 +123,6 @@ def _install_save_wrapper() -> None:
         values = call.arguments
         if values.get("ckpt_format") not in (None, "torch_dist") or values.get("adapter_key_filter") is not None:
             raise NotImplementedError("native checkpointing supports full torch_dist checkpoints")
-        if values.get("on_saved") is not None:
-            raise NotImplementedError("native checkpointing does not provide Megatron checkpoint callbacks")
         return native_save.save_checkpoint(
             native_save.SaveCheckpointArgs(
                 iteration=values["iteration"],
@@ -142,6 +140,7 @@ def _install_save_wrapper() -> None:
                 rng_state_key_prefix=values.get("rng_state_key_prefix", ""),
                 output_directory=values.get("save"),
                 verify_integrity=values.get("verify_integrity"),
+                on_saved=values.get("on_saved"),
             ),
         )
 

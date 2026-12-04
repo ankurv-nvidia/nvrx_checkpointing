@@ -310,7 +310,8 @@ def test_retention_waits_for_successful_durable_completion(
     waits: list[tuple[Callable[..., None], tuple[object, ...]]] = []
     retention.args.async_save = async_save
     retention.args.use_distributed_optimizer = False
-    save_args = save.SaveCheckpointArgs(120, object(), None, None, 0)
+    callbacks = []
+    save_args = save.SaveCheckpointArgs(120, object(), None, None, 0, on_saved=lambda: callbacks.append(retention.tracker.read_text()))
 
     class Root:
         startedAt = 0  # noqa: N815
@@ -346,6 +347,7 @@ def test_retention_waits_for_successful_durable_completion(
     monkeypatch.setattr(save, "register_state_dict", lambda _state, _iteration: Root())
     monkeypatch.setattr(save, "_get_executor", ManualExecutor)
     monkeypatch.setattr(save.checkpoint, "wait_for_ckpt_finalize", wait_for_finalize)
+    monkeypatch.setattr(save.torch.distributed, "barrier", lambda: None)
 
     if not async_save and failure:
         with pytest.raises(RuntimeError, match="checkpoint durability failed"):
@@ -357,13 +359,42 @@ def test_retention_waits_for_successful_durable_completion(
     retention.wait()
 
     if failure:
+        assert callbacks == []
         assert retention.tracker.read_text() == "100"
         assert retention.checkpoint(retention.args.save, 100).is_dir()
         assert retention.deleted == []
     else:
+        save.maybe_finalize_async_save(blocking=True)
+        assert callbacks == ["120"]
         assert retention.tracker.read_text() == "120"
         assert not retention.checkpoint(retention.args.save, 100).exists()
         assert retention.deleted == [(100, "120", True)]
+
+
+@pytest.mark.parametrize("async_save", [False, True])
+@pytest.mark.parametrize("initialized", [False, True])
+@pytest.mark.parametrize("has_callback", [False, True])
+def test_save_callback_follows_synchronous_rank_publication(  # noqa: PLR0913, PLR0917
+    save: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    async_save: bool,
+    initialized: bool,
+    has_callback: bool,
+) -> None:
+    events = []
+    settings = SimpleNamespace(save=tmp_path, async_save=async_save)
+    on_saved = (lambda: events.append("callback")) if has_callback else None
+    save_args = save.SaveCheckpointArgs(2, [], None, None, 0, on_saved=on_saved)
+    monkeypatch.setattr(save, "_write_checkpoint_tracker", lambda *_: events.append("publication"))
+    monkeypatch.setattr(save.torch.distributed, "is_initialized", lambda: initialized)
+    monkeypatch.setattr(save.torch.distributed, "barrier", lambda: events.append("all ranks published"))
+
+    save._publish_checkpoint(save_args, settings, tmp_path, None)
+
+    assert events == [
+        "publication", *(["all ranks published"] if initialized and not async_save else []), *(["callback"] if has_callback else []),
+    ]
 
 
 def test_checkpoint_span_preserves_names_and_attributes(save: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:

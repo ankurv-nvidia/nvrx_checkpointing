@@ -402,6 +402,7 @@ def test_training_save_forwards_constructed_groups(monkeypatch: pytest.MonkeyPat
         "rng_state_key_prefix": "grid.",
         "output_directory": None,
         "verify_integrity": None,
+        "on_saved": None,
     }
 
 
@@ -417,11 +418,14 @@ def test_training_save_forwards_main_checkpoint_options(monkeypatch: pytest.Monk
     assert save_args.verify_integrity is False
 
 
-def test_training_save_rejects_megatron_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_training_save_forwards_megatron_callback(monkeypatch: pytest.MonkeyPatch) -> None:
     _, calls = _load_integration(monkeypatch)
-    with pytest.raises(NotImplementedError, match="checkpoint callbacks"):
-        calls.training_module.save_checkpoint(10, "model", "optimizer", "scheduler", 123, on_saved=lambda: None)
-    assert calls.native_saves == []
+    on_saved = object()
+
+    calls.training_module.save_checkpoint(10, "model", "optimizer", "scheduler", 123, on_saved=on_saved)
+
+    (save_args,), _ = calls.native_saves[0]
+    assert save_args.on_saved is on_saved
 
 
 def test_train_does_not_register_state_without_a_load(monkeypatch: pytest.MonkeyPatch) -> None:

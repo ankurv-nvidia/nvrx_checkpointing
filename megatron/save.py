@@ -79,6 +79,7 @@ class SaveCheckpointArgs:
     rng_state_key_prefix: str = ""
     output_directory: str | None = None
     verify_integrity: bool | None = None
+    on_saved: Callable[[], None] | None = None
 
 
 @dataclass
@@ -441,6 +442,10 @@ def _publish_checkpoint(
         _write_train_state(train_state, Path(state_filename(settings.save, prefix="latest")))
     _write_checkpoint_tracker(settings, save_args.iteration)
     print_rank_0(f"  [{_timestamp()}] successfully saved checkpoint from iteration {save_args.iteration:7d} to {settings.save}")
+    if not settings.async_save and torch.distributed.is_initialized():
+        torch.distributed.barrier()
+    if save_args.on_saved is not None:
+        save_args.on_saved()
 
 
 def save_checkpoint(save_args: SaveCheckpointArgs) -> None:
