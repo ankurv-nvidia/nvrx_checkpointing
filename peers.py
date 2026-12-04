@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -292,16 +293,34 @@ class NvrxCyclePeerResolver:
         return ordered_peers
 
 
-def detect_environment_peers(rank: int, world_size: int) -> OrderedPeers | None:
+def detect_torch_rank() -> int:
+    import torch.distributed as dist  # noqa: PLC0415
+
+    if not dist.is_initialized():
+        raise RuntimeError("torch distributed is not initialized")
+    return dist.get_rank()
+
+
+def detect_torch_world_size() -> int:
+    import torch.distributed as dist  # noqa: PLC0415
+
+    if not dist.is_initialized():
+        raise RuntimeError("torch distributed is not initialized")
+    return dist.get_world_size()
+
+
+def detect_environment_peers() -> tuple[OrderedPeers, int, int] | None:
     """Resolve peers when scheduler or launcher metadata covers the whole world."""
+    rank = int(os.environ.get("RANK", None) or detect_torch_rank())
+    world_size = int(os.environ.get("WORLD_SIZE", None) or detect_torch_world_size())
     if world_size <= 0 or not 0 <= rank < world_size:
         raise ValueError(f"invalid distributed rank/world size: rank={rank}, world_size={world_size}")
     slurm = SlurmPeerResolver.from_environment()
     if slurm and (ordered_peers := slurm.resolve(world_size)):
-        return ordered_peers
+        return ordered_peers, rank, world_size
     cycle = NvrxCyclePeerResolver.from_environment()
     if cycle:
-        return cycle.resolve(rank, world_size)
+        return cycle.resolve(rank, world_size), rank, world_size
     return None
 
 
@@ -309,7 +328,7 @@ _configured_peers: dict[object, OrderedPeers] = {}
 _resolved_peers: dict[object, OrderedPeers] = {}
 
 
-def set_ordered_peers(ordered_peers: OrderedPeers | None, *, process_group: object) -> None:
+def set_ordered_peers(ordered_peers: OrderedPeers, process_group: object) -> None:
     """Configure a group's host ordering before its first resolution."""
     if process_group is None:
         raise TypeError("process_group must be a concrete process group")
@@ -323,7 +342,7 @@ def set_ordered_peers(ordered_peers: OrderedPeers | None, *, process_group: obje
         _configured_peers[process_group] = ordered_peers
 
 
-def get_ordered_peers(rank: int, world_size: int, process_group: object) -> OrderedPeers | None:
+def get_ordered_peers(rank: int, world_size: int, process_group: object) -> OrderedPeers:
     """Resolve configured or environment peers without distributed collectives."""
     if process_group is None:
         raise TypeError("process_group must be a concrete process group")
@@ -341,14 +360,27 @@ def get_ordered_peers(rank: int, world_size: int, process_group: object) -> Orde
         if len(ordered_peers.peers) * ordered_peers.ranks_per_peer != world_size:
             raise ValueError(f"checkpoint peers do not cover world_size={world_size}: {ordered_peers}")
         _resolved_peers[process_group] = ordered_peers
+    if ordered_peers is None:
+        raise RuntimeError("Failed to resolve ordered peers for the given process group")
     return ordered_peers
 
 
-def detect_peers_from_process_group(process_group: object) -> OrderedPeers:
+def detect_peers_from_process_group() -> tuple[OrderedPeers, int, int] | None:
+    if importlib.util.find_spec("torch.distributed") is None:
+        return None
+    import torch.distributed  # noqa: PLC0415
+
+    world_size = detect_torch_world_size()
+    if torch.distributed.get_backend() == "nccl" and world_size <= torch.cuda.device_count():
+        return OrderedPeers(("localhost",), world_size), 0, world_size
+
     """Gather and configure the group's contiguous, equally sized host ranks."""
+    if not torch.distributed.is_initialized():
+        raise RuntimeError("peer discovery requires initialized distributed communication")
+    process_group = torch.distributed.group.WORLD
     if process_group is None:
-        raise TypeError("process_group must be a concrete process group")
-    rank, world_size = process_group.rank(), process_group.size()
+        raise RuntimeError("torch distributed group WORLD is not available")
+    rank = detect_torch_rank()
     if world_size <= 0 or not 0 <= rank < world_size:
         raise ValueError(f"invalid distributed rank/world size: rank={rank}, world_size={world_size}")
     if process_group not in _resolved_peers and process_group not in _configured_peers:
@@ -364,4 +396,12 @@ def detect_peers_from_process_group(process_group: object) -> OrderedPeers:
         if hostnames != [host for host in hosts for _ in range(ranks_per_peer)]:
             raise RuntimeError("checkpoint ranks require contiguous equal-sized host groups")
         set_ordered_peers(OrderedPeers(hosts, ranks_per_peer), process_group=process_group)
-    return get_ordered_peers(rank, world_size, process_group)
+    return get_ordered_peers(rank, world_size, process_group), rank, world_size
+
+
+def detect_peers() -> tuple[OrderedPeers, int, int]:
+    """Resolve the ordered checkpoint peers without distributed communication."""
+    result = detect_environment_peers() or detect_peers_from_process_group()
+    if result is not None:
+        return result
+    raise RuntimeError("Unable to detect peers for distributed run")

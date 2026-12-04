@@ -36,6 +36,7 @@ from megatron.training.utils import print_rank_0
 
 from .. import checkpoint  # noqa: TID252
 from ..ckpt_diag import diagnose_checkpoint_server_failure  # noqa: TID252
+from ..peers import detect_peers  # noqa: TID252
 from ..quantized_snapshot import preserve_quantized_tensors  # noqa: TID252
 from ..telemetry import assert_cuda_memory_unchanged, managed_span  # noqa: TID252
 
@@ -43,7 +44,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from contextlib import AbstractContextManager
 
-    from ..peers import OrderedPeers  # noqa: TID252
 
 _DCP_COMMON_STATE_KEY = "common_state/shard_0_1"
 _CONTENT_METADATA_KEY = "content_metadata"
@@ -54,9 +54,10 @@ _RNG_STATE_KEY = "rng_state"
 class CheckpointWriter:
     """Own the C++ checkpoint root and its snapshot sequence."""
 
-    def __init__(self, session_id: int, rank: int, world_size: int, *, ordered_peers: OrderedPeers) -> None:
-        self.root = checkpoint.model_state.create_root(session_id, rank, world_size, **ordered_peers.checkpoint_args())
-        self.snapshot_id = 0
+    def __init__(self, session_id: int) -> None:
+        self.peers, rank, world_size = detect_peers()
+        self.session_id = session_id
+        self.root = checkpoint.model_state.create_root(self.session_id, rank, world_size)
 
 
 @dataclass
@@ -125,8 +126,7 @@ def _checkpoint_span(name: str, iteration: int) -> AbstractContextManager[object
 def save_state_dict_checkpoint(  # noqa: PLR0913
     state_dict: dict,
     checkpoint_dir: str | Path,
-    *,
-    writer: CheckpointWriter,
+    snapshot_id: int,
     async_save: bool = False,
     content_metadata: dict | None = None,
     verify_integrity: bool = False,
@@ -136,8 +136,9 @@ def save_state_dict_checkpoint(  # noqa: PLR0913
     maybe_finalize_async_save(blocking=True)
     if content_metadata is not None:
         state_dict = {**state_dict, _CONTENT_METADATA_KEY: content_metadata}
+    writer = getattr(save_state_dict_checkpoint, "writer", None) or CheckpointWriter(0)
+    save_state_dict_checkpoint.writer = writer  # type: ignore
     root = writer.root
-    snapshot_id = writer.snapshot_id + 1
     with preserve_quantized_tensors():
         sharded_part, common = save_preprocess(state_dict, validate_access_integrity=False)
         captured = dict(sharded_part)
@@ -360,8 +361,8 @@ def save_checkpoint(save_args: SaveCheckpointArgs, *, writer: CheckpointWriter) 
                         request = save_state_dict_checkpoint(
                             state_dict,
                             checkpoint_dir,
+                            iteration,
                             async_save=getattr(args, "async_save", False),
-                            writer=writer,
                         )
                     if request is None:
                         finalize_fn()
