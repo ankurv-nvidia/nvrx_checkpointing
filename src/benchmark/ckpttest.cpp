@@ -34,6 +34,7 @@
 
 #include <catch2/catch_session.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 
 #include <opentelemetry/proto/collector/logs/v1/logs_service.pb.h>
@@ -248,6 +249,59 @@ TEST_CASE("shared-memory ring geometry supports runtime slot counts", "[shmem][c
     CHECK(created.SlotCount() == 4);
     CHECK(opened.SlotCount() == 4);
     CHECK(opened.SlotSize() == Queue::AlignBoundary);
+}
+
+TEST_CASE("shared-memory writers retain a bounded stalled-reader failure", "[shmem][tier1]")
+{
+    using namespace std::chrono_literals;
+    using Queue = checkpoint::ipc::MsgQueue;
+    struct Timeout
+    {
+        char const* name{"NATIVE_CKPT_SHM_RING_BUFFER_WRITE_TIMEOUT_SECONDS"};
+        std::string previous;
+        bool        present{};
+        Timeout()
+        {
+            if (auto const* value = ::getenv(name); value != nullptr)
+            {
+                present  = true;
+                previous = value;
+            }
+            ::setenv(name, "1", 1);
+        }
+        ~Timeout()
+        {
+            if (present) { ::setenv(name, previous.c_str(), 1); }
+            else
+            {
+                ::unsetenv(name);
+            }
+        }
+    } timeout;
+    auto const name = fmt::format("nvrx_ckpttest_stalled_reader_{}", ::getpid());
+    boost::interprocess::shared_memory_object::remove(name.c_str());
+    auto created = Queue::Create(name, Queue::MinimumShmSize(4), 4);
+    auto writer  = Queue::Open(name);
+    for (size_t i = 0; i < writer.SlotCount(); ++i) { writer.Push(checkpoint::ipc::Message::Ping{}, nullptr, 0); }
+    auto       pending = std::async(std::launch::async, [&writer] {
+        try
+        {
+            writer.Push(checkpoint::ipc::Message::Ping{}, nullptr, 0);
+        } catch (std::exception const& error) { return std::string{error.what()}; }
+        return std::string{};
+    });
+    auto const status  = pending.wait_for(3s);
+    if (status != std::future_status::ready) { writer.Stop(); }
+    auto const failure = pending.get();
+    auto*      control = reinterpret_cast<Queue::Control*>(created.GetShmDataRegion().data());
+    while (control->rbeg < control->rend)
+    {
+        created.BeginRead();
+        created.EndRead();
+    }
+    writer.Flush();
+    CHECK(status == std::future_status::ready);
+    CHECK(failure.find("No heartbeat from reader") != std::string::npos);
 }
 
 // Stem-based subdirectory under the test temp root. Not strictly unique across
@@ -1313,6 +1367,139 @@ static auto RequestTestQueue(Rank rank, uint64_t snapshotSize, int32_t numaNode)
     serdes::WriteTrivial(body, snapshotSize);
     serdes::WriteTrivial(body, numaNode);
     return PostToTestServer(fmt::format("/api/shmqueue/{}/{}", checkpoint::ipc::SessionId::Default, rank), body.str());
+}
+
+TEST_CASE("active shared-memory readers progress during another queue initialization", "[server][shmem][tier2]")
+{
+    using namespace std::chrono_literals;
+    using Queue         = checkpoint::ipc::MsgQueue;
+    namespace http      = boost::beast::http;
+    auto const heldCall = GENERATE(size_t{0}, size_t{1});
+    INFO("held initialization callback " << heldCall);
+    struct Environment
+    {
+        std::array<char const*, 3> names{"NATIVE_CKPT_SHM_RING_BUFFER_SIZE",
+                                         "NATIVE_CKPT_SHM_RING_BUFFER_SLOTS",
+                                         "NATIVE_CKPT_SHM_RING_BUFFER_NUM_QUEUES"};
+        std::array<std::string, 3> previous;
+        std::array<bool, 3>        present{};
+        Environment()
+        {
+            for (size_t i = 0; i < names.size(); ++i)
+            {
+                if (auto const* value = ::getenv(names[i]); value != nullptr)
+                {
+                    present[i]  = true;
+                    previous[i] = value;
+                }
+                ::setenv(names[i], i == 0 ? "32MiB" : (i == 1 ? "4" : "2"), 1);
+            }
+        }
+        ~Environment()
+        {
+            for (size_t i = 0; i < names.size(); ++i)
+            {
+                if (present[i]) { ::setenv(names[i], previous[i].c_str(), 1); }
+                else
+                {
+                    ::unsetenv(names[i]);
+                }
+            }
+        }
+    } environment;
+    std::unique_ptr<Queue>    queue;
+    std::future<http::status> initialization;
+    std::future<void>         traffic;
+    struct Gate
+    {
+        std::promise<void>       entered;
+        std::promise<void>       released;
+        std::shared_future<void> resume{released.get_future().share()};
+        bool                     open{false};
+        std::atomic<size_t>      calls{};
+        size_t                   heldCall{};
+        void                     Release()
+        {
+            if (!open)
+            {
+                released.set_value();
+                open = true;
+            }
+        }
+    } gate;
+    gate.heldCall                                 = heldCall;
+    auto                                  entered = gate.entered.get_future();
+    std::shared_ptr<SvcRef::LocalProcCli> serviceRef;
+    struct Cleanup
+    {
+        Gate&                                  gate;
+        std::future<http::status>&             initialization;
+        std::future<void>&                     traffic;
+        std::unique_ptr<Queue>&                queue;
+        std::shared_ptr<SvcRef::LocalProcCli>& serviceRef;
+        ~Cleanup()
+        {
+            gate.Release();
+            if (traffic.valid())
+            {
+                if (queue && traffic.wait_for(3s) != std::future_status::ready) { queue->Stop(); }
+                traffic.wait();
+            }
+            if (initialization.valid()) { initialization.wait(); }
+            serviceRef.reset();
+            WaitForAllServersToSpinDown();
+        }
+    } cleanup{gate, initialization, traffic, queue, serviceRef};
+    EnsureInprocServer(
+        0,
+        [](void* context, uint8_t index) {
+            if (index == 1)
+            {
+                auto& value = *static_cast<Gate*>(context);
+                if (value.calls.fetch_add(1) == value.heldCall)
+                {
+                    value.entered.set_value();
+                    value.resume.wait();
+                }
+            }
+        },
+        &gate);
+    serviceRef = SvcRef::CliAcquireLocalProc(0);
+    std::ostringstream activation;
+    serdes::WriteBlobWithSize<uint16_t>(activation, "");
+    StateSerDes::WriteTopology(activation, SingleRankTopo(0, 2));
+    REQUIRE(PostToTestServer("/api/activatesession/0", activation.str()) == http::status::ok);
+    REQUIRE(RequestTestQueue(Rank{0}, 16, -1) == http::status::ok);
+    queue                    = Queue::OpenUniquePtr(checkpoint::ipc::Message::RequestChannelName(0, 0));
+    initialization           = std::async(std::launch::async, [] { return RequestTestQueue(Rank{1}, 16, -1); });
+    auto const enteredStatus = entered.wait_for(5s);
+    if (enteredStatus == std::future_status::ready)
+    {
+        traffic = std::async(std::launch::async, [&queue] {
+            for (size_t i = 0; i < 8; ++i) { queue->Push(checkpoint::ipc::Message::Ping{}, nullptr, 0); }
+            queue->Flush();
+        });
+    }
+    auto const trafficStatus = traffic.valid() ? traffic.wait_for(3s) : std::future_status::timeout;
+    gate.Release();
+    auto const initStatus   = initialization.wait_for(5s);
+    auto       initResponse = http::status::unknown;
+    if (initStatus == std::future_status::ready) { initResponse = initialization.get(); }
+    std::string failure;
+    if (traffic.valid())
+    {
+        try
+        {
+            traffic.get();
+        } catch (std::exception const& error) { failure = error.what(); }
+    }
+    queue->Flush();
+    CHECK(enteredStatus == std::future_status::ready);
+    CHECK(initStatus == std::future_status::ready);
+    CHECK(initResponse == http::status::ok);
+    CHECK(trafficStatus == std::future_status::ready);
+    INFO(failure);
+    CHECK(failure.empty());
 }
 
 static std::shared_ptr<StateTree> GetTestSnapshotRegistry(Rank rank, checkpoint::ipc::SessionId sessionId)

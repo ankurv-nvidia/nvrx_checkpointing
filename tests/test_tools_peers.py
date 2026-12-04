@@ -70,8 +70,7 @@ def test_expand_slurm_nodelist_prefers_scontrol(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(
         peers.subprocess,
         "run",
-        lambda command, **_kwargs: commands.append(command)
-        or SimpleNamespace(returncode=0, stdout="scheduler-a\nscheduler-b\n"),
+        lambda command, **_kwargs: commands.append(command) or SimpleNamespace(returncode=0, stdout="scheduler-a\nscheduler-b\n"),
     )
 
     assert peers._expand_slurm_nodelist("scheduler[1-2]") == ["scheduler-a", "scheduler-b"]
@@ -94,9 +93,7 @@ def test_expand_rank_ranges(monkeypatch: pytest.MonkeyPatch) -> None:
     peers = _load_peers(monkeypatch)
     expand = peers.NvrxCyclePeerResolver._expand_rank_ranges
     assert expand("0-3") == [0, 1, 2, 3]
-    assert expand("0-15,48-63,32-47,16-31") == (
-        list(range(16)) + list(range(48, 64)) + list(range(32, 48)) + list(range(16, 32))
-    )
+    assert expand("0-15,48-63,32-47,16-31") == (list(range(16)) + list(range(48, 64)) + list(range(32, 48)) + list(range(16, 32)))
     assert expand("5") == [5]
 
 
@@ -191,12 +188,16 @@ def _write_cycle_info(tmp_path: Path, nodes: list[str], ranks: list[int], cycle:
         return ",".join(ranges)
 
     path = tmp_path / f"cycle_info.100.0.{cycle}"
-    path.write_text(json.dumps({
-        "cycle_number": cycle,
-        "active_nodes": compress_nodes(nodes),
-        "active_ranks": compress_ranks(ranks),
-        "standby_nodes": "",
-    }))
+    path.write_text(
+        json.dumps(
+            {
+                "cycle_number": cycle,
+                "active_nodes": compress_nodes(nodes),
+                "active_ranks": compress_ranks(ranks),
+                "standby_nodes": "",
+            },
+        ),
+    )
     return path
 
 
@@ -290,11 +291,337 @@ def test_detect_peers_without_cycle_info_or_covering_allocation(monkeypatch: pyt
     monkeypatch.setenv("SLURM_TASKS_PER_NODE", "1(x16)")
     monkeypatch.setenv("SLURM_NTASKS", "16")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
-    with pytest.raises(RuntimeError, match="--ft-cycle-info-dir"):
-        peers.detect_environment_peers(0, 256)
+    assert peers.detect_environment_peers(0, 256) is None
 
 
 def test_detect_peers_rejects_invalid_rank(monkeypatch: pytest.MonkeyPatch) -> None:
     peers = _load_peers(monkeypatch)
     with pytest.raises(ValueError, match="rank=4, world_size=4"):
         peers.detect_environment_peers(4, 4)
+
+
+class _ProcessGroup:
+    def __init__(self, world_size: int, rank: int = 0) -> None:
+        self._world_size = world_size
+        self._rank = rank
+
+    def rank(self) -> int:
+        return self._rank
+
+    def size(self) -> int:
+        return self._world_size
+
+
+def _mock_distributed(
+    monkeypatch: pytest.MonkeyPatch,
+    hostnames: tuple[str, ...] = (),
+    *,
+    initialized: bool = True,
+) -> SimpleNamespace:
+    state = SimpleNamespace(initialized=initialized, hostnames=hostnames, calls=[])
+    distributed = ModuleType("torch.distributed")
+    distributed.group = SimpleNamespace(WORLD=_ProcessGroup(len(hostnames)) if initialized else None)
+    distributed.is_initialized = lambda: state.initialized
+
+    def gather(output: list[str], hostname: str, *, group: object) -> None:
+        state.calls.append((hostname, group))
+        output[:] = state.hostnames
+
+    distributed.all_gather_object = gather
+    torch = ModuleType("torch")
+    torch.distributed = distributed
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torch.distributed", distributed)
+    state.distributed = distributed
+    return state
+
+
+@pytest.mark.parametrize("name", ["set_ordered_peers", "get_ordered_peers", "detect_peers_from_process_group"])
+def test_peer_apis_require_concrete_process_groups(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    peers = _load_peers(monkeypatch)
+    args = {"set_ordered_peers": (peers.OrderedPeers(("host",), 1),), "get_ordered_peers": (0, 1)}.get(name, ())
+    with pytest.raises(TypeError, match="process_group"):
+        getattr(peers, name)(*args)
+    with pytest.raises(TypeError, match="concrete process group"):
+        getattr(peers, name)(*args, process_group=None)
+
+
+def test_configured_peers_override_environment_and_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch, ("host",) * 4)
+    group = state.distributed.group.WORLD
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "node[invalid]")
+    monkeypatch.setenv("SLURM_TASKS_PER_NODE", "invalid")
+    topology = peers.OrderedPeers(("custom-z", "custom-a"), 2)
+    peers.set_ordered_peers(topology, process_group=group)
+
+    assert peers.get_ordered_peers(3, 4, group) == topology
+    assert peers.detect_peers_from_process_group(group) == topology
+    assert state.calls == []
+
+
+def test_clearing_unused_configuration_restores_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch)
+    group = state.distributed.group.WORLD
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "node[1-2]")
+    monkeypatch.setenv("SLURM_TASKS_PER_NODE", "2(x2)")
+    monkeypatch.setenv("SLURM_NTASKS", "4")
+    peers.set_ordered_peers(peers.OrderedPeers(("overridden",), 4), process_group=group)
+    peers.set_ordered_peers(None, process_group=group)
+
+    assert peers.get_ordered_peers(0, 4, group) == peers.OrderedPeers(("node1", "node2"), 2)
+
+
+def test_world_configuration_uses_the_concrete_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch)
+    topology = peers.OrderedPeers(("rank-host",), 2)
+    group = state.distributed.group.WORLD
+    peers.set_ordered_peers(topology, process_group=group)
+
+    assert peers.get_ordered_peers(1, 2, group) == topology
+    assert state.calls == []
+
+
+def test_subgroup_configuration_is_independent(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch)
+    world = state.distributed.group.WORLD
+    world_topology = peers.OrderedPeers(("world-host",), 4)
+    subgroup_topology = peers.OrderedPeers(("subgroup-host",), 2)
+    subgroup = _ProcessGroup(2)
+    peers.set_ordered_peers(world_topology, process_group=world)
+    peers.set_ordered_peers(subgroup_topology, process_group=subgroup)
+
+    assert peers.get_ordered_peers(0, 2, subgroup) == subgroup_topology
+    assert peers.get_ordered_peers(0, 4, world) == world_topology
+    assert state.calls == []
+
+
+def test_subgroup_discovery_uses_actual_group_and_ignores_world_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch, ("host-b", "host-b", "host-a", "host-a"))
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "node[invalid]")
+    monkeypatch.setenv("SLURM_TASKS_PER_NODE", "invalid")
+    monkeypatch.setattr(peers.socket, "gethostname", lambda: "host-b")
+    peers.set_ordered_peers(peers.OrderedPeers(("world-host",), 4), process_group=state.distributed.group.WORLD)
+    subgroup = _ProcessGroup(4)
+
+    assert peers.get_ordered_peers(0, 4, subgroup) is None
+    assert state.calls == []
+    topology = peers.OrderedPeers(("host-b", "host-a"), 2)
+    assert peers.detect_peers_from_process_group(subgroup) == topology
+    assert peers.get_ordered_peers(0, 4, subgroup) == topology
+    assert peers.detect_peers_from_process_group(subgroup) == topology
+    assert state.calls == [("host-b", subgroup)]
+
+
+def test_world_environment_precedes_host_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch)
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "node[1-2]")
+    monkeypatch.setenv("SLURM_TASKS_PER_NODE", "2(x2)")
+    monkeypatch.setenv("SLURM_NTASKS", "4")
+
+    assert peers.get_ordered_peers(0, 4, state.distributed.group.WORLD) == peers.OrderedPeers(("node1", "node2"), 2)
+    assert state.calls == []
+
+
+def test_noncovering_slurm_allocation_requires_explicit_world_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    hostnames = ("ray-host-b",) * 8 + ("ray-host-d",) * 8
+    state = _mock_distributed(monkeypatch, hostnames)
+    group = state.distributed.group.WORLD
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "node[1-8]")
+    monkeypatch.setenv("SLURM_TASKS_PER_NODE", "1(x8)")
+    monkeypatch.setenv("SLURM_NTASKS", "8")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setattr(peers.socket, "gethostname", lambda: "ray-host-b")
+
+    assert peers.get_ordered_peers(0, 16, group) is None
+    assert state.calls == []
+    assert peers.detect_peers_from_process_group(group) == peers.OrderedPeers(("ray-host-b", "ray-host-d"), 8)
+    assert state.calls == [("ray-host-b", group)]
+
+
+def test_ray_step_metadata_with_full_allocation_requires_explicit_world_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    hosts = ("nvl72d006-T18", "nvl72d004-T11", "nvl72d006-T17", "nvl72d004-T13")
+    state = _mock_distributed(monkeypatch, tuple(host for host in hosts for _ in range(4)))
+    group = state.distributed.group.WORLD
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "nvl72d004-T[11,13],nvl72d006-T[17-18]")
+    monkeypatch.setenv("SLURM_TASKS_PER_NODE", "1")
+    monkeypatch.setenv("SLURM_NTASKS", "1")
+    monkeypatch.setenv("WORLD_SIZE", "16")
+    monkeypatch.setattr(peers.socket, "gethostname", lambda: hosts[0])
+
+    assert peers.get_ordered_peers(0, 16, group) is None
+    assert state.calls == []
+    assert peers.detect_peers_from_process_group(group) == peers.OrderedPeers(hosts, 4)
+    assert peers.get_ordered_peers(0, 16, group) == peers.OrderedPeers(hosts, 4)
+    assert state.calls == [(hosts[0], group)]
+
+
+@pytest.mark.parametrize(("task_count", "local_world_size"), [("16", None), ("4", "4")])
+def test_covering_slurm_metadata_retains_cardinality_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    task_count: str,
+    local_world_size: str | None,
+) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch, ("fallback-host",) * 16)
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "node[1-4]")
+    monkeypatch.setenv("SLURM_TASKS_PER_NODE", "1")
+    monkeypatch.setenv("SLURM_NTASKS", task_count)
+    if local_world_size is not None:
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", local_world_size)
+
+    with pytest.raises(RuntimeError, match=r"expands to 4 nodes.*specifies 1 entries"):
+        peers.get_ordered_peers(0, 16, state.distributed.group.WORLD)
+    assert state.calls == []
+
+
+@pytest.mark.parametrize(
+    "hostnames",
+    [
+        ("host-a", "host-a", "host-a", "host-b"),
+        ("host-a", "host-b", "host-a", "host-b"),
+    ],
+)
+def test_host_discovery_rejects_nonuniform_or_interleaved_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+    hostnames: tuple[str, ...],
+) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch, hostnames)
+    group = state.distributed.group.WORLD
+    monkeypatch.setattr(peers.socket, "gethostname", lambda: "host-a")
+    with pytest.raises(RuntimeError, match="contiguous equal-sized host groups"):
+        peers.detect_peers_from_process_group(group)
+    assert peers.get_ordered_peers(0, 4, group) is None
+    state.hostnames = ("host-a", "host-a", "host-b", "host-b")
+
+    assert peers.detect_peers_from_process_group(group) == peers.OrderedPeers(("host-a", "host-b"), 2)
+    assert state.calls == [("host-a", group), ("host-a", group)]
+
+
+def test_configured_peers_must_cover_world_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    group = _ProcessGroup(8)
+    peers.set_ordered_peers(peers.OrderedPeers(("host-a", "host-b"), 2), process_group=group)
+    with pytest.raises(ValueError, match="do not cover world_size=8"):
+        peers.get_ordered_peers(0, 8, group)
+    with pytest.raises(ValueError, match="do not cover world_size=8"):
+        peers.detect_peers_from_process_group(group)
+    corrected = peers.OrderedPeers(("host-a", "host-b"), 4)
+    peers.set_ordered_peers(corrected, process_group=group)
+
+    assert peers.get_ordered_peers(0, 8, group) == corrected
+
+
+@pytest.mark.parametrize(("rank", "world_size"), [(-1, 4), (4, 4), (0, 0)])
+def test_configured_peers_require_a_valid_rank(
+    monkeypatch: pytest.MonkeyPatch,
+    rank: int,
+    world_size: int,
+) -> None:
+    peers = _load_peers(monkeypatch)
+    group = _ProcessGroup(world_size, rank)
+    peers.set_ordered_peers(peers.OrderedPeers(("host-a",), 4), process_group=group)
+
+    with pytest.raises(ValueError, match="invalid distributed rank/world size"):
+        peers.get_ordered_peers(rank, world_size, group)
+    with pytest.raises(ValueError, match="invalid distributed rank/world size"):
+        peers.detect_peers_from_process_group(group)
+
+
+def test_resolved_topology_is_stable_and_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch, ("host-a", "host-b"))
+    group = state.distributed.group.WORLD
+    topology = peers.detect_peers_from_process_group(group)
+    peers.set_ordered_peers(topology, process_group=group)
+    state.hostnames = ("host-c", "host-d")
+
+    assert peers.get_ordered_peers(0, 2, group) == topology
+    assert peers.detect_peers_from_process_group(group) == topology
+    assert len(state.calls) == 1
+    with pytest.raises(RuntimeError, match="fixed after their first resolution"):
+        peers.set_ordered_peers(peers.OrderedPeers(("host-c", "host-d"), 1), process_group=group)
+    with pytest.raises(RuntimeError, match="fixed after their first resolution"):
+        peers.set_ordered_peers(None, process_group=group)
+
+
+def test_resolver_propagates_malformed_scheduler_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch, ("fallback-host",) * 4)
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "node[1-2]")
+    monkeypatch.setenv("SLURM_TASKS_PER_NODE", "invalid")
+
+    with pytest.raises(RuntimeError, match="invalid SLURM_TASKS_PER_NODE"):
+        peers.get_ordered_peers(0, 4, state.distributed.group.WORLD)
+    assert state.calls == []
+
+
+def test_resolver_propagates_invalid_cycle_metadata(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch, ("fallback-host",) * 4)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    nodes = ["node01", "node02"]
+    monkeypatch.setenv("NVRX_CURRENT_CYCLE_INFO", str(_write_cycle_info(tmp_path, nodes, [0, 1])))
+
+    with pytest.raises(RuntimeError, match="does not match world size 4"):
+        peers.get_ordered_peers(0, 4, state.distributed.group.WORLD)
+    assert state.calls == []
+
+
+def test_uninitialized_single_rank_uses_localhost(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch, initialized=False)
+
+    assert peers.get_ordered_peers(0, 1, _ProcessGroup(1)) == peers.OrderedPeers(("localhost",), 1)
+    assert state.calls == []
+
+
+def test_multi_rank_discovery_requires_initialized_communication(monkeypatch: pytest.MonkeyPatch) -> None:
+    peers = _load_peers(monkeypatch)
+    state = _mock_distributed(monkeypatch, initialized=False)
+
+    with pytest.raises(RuntimeError, match="requires initialized distributed communication"):
+        peers.detect_peers_from_process_group(_ProcessGroup(2))
+    assert state.calls == []
+
+
+def _distributed_peer_probe(rank: int, rendezvous: str) -> None:
+    from datetime import timedelta  # noqa: PLC0415
+
+    import torch.distributed as dist  # noqa: PLC0415
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=10))
+    try:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            peers = _load_peers(monkeypatch)
+            monkeypatch.setattr(peers.socket, "gethostname", lambda: f"rank-host-{rank}")
+            world = dist.group.WORLD
+            topology = peers.OrderedPeers(("rank-host-0", "rank-host-1"), 1)
+            assert peers.detect_peers_from_process_group(world) == topology
+            subgroup = dist.new_group([0, 1], backend="gloo")
+            subgroup_topology = peers.OrderedPeers(("configured-subgroup",), 2)
+            peers.set_ordered_peers(subgroup_topology, process_group=subgroup)
+
+            def unexpected_gather(*_args: object, **_kwargs: object) -> None:
+                pytest.fail("resolved peer topology must not perform another collective")
+
+            monkeypatch.setattr(dist, "all_gather_object", unexpected_gather)
+            assert peers.get_ordered_peers(rank, 2, world) == topology
+            assert peers.detect_peers_from_process_group(world) == topology
+            assert peers.get_ordered_peers(rank, 2, subgroup) == subgroup_topology
+            assert peers.detect_peers_from_process_group(subgroup) == subgroup_topology
+    finally:
+        dist.destroy_process_group()
+
+
+def test_process_group_detection_sets_and_caches_rank_ordered_peers(tmp_path: Path) -> None:
+    multiprocessing = pytest.importorskip("torch.multiprocessing")
+    multiprocessing.spawn(_distributed_peer_probe, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2, join=True)

@@ -115,12 +115,84 @@ Keep the existing `--ckpt-format torch_dist`, `--save`, `--load`, and
 Megatron's argument parser or optimizer classes. It stages each checkpoint and
 lets the checkpoint daemon persist it. Saves are chained back-to-back: a later
 checkpoint waits for the previous one to become durable before taking its next
-snapshot. With `--async-save`, the durability wait and tracker-file update run
-off the training thread through the package's rank-local queue. If the previous
-save is still running when the next one starts, the native provider emits a
-flushed warning and appends the time spent waiting in milliseconds on the same
-log line.
+snapshot. With `--async-save`, the durability wait runs in the background. The
+calling thread publishes the checkpoint when it polls or drains the native
+queue. If the previous save is still running when the next one starts, the
+native provider emits a flushed warning and appends the time spent waiting
+in milliseconds on the same log line.
 
 Comparison harnesses that need a `native`/`nvrx` selector can opt in to
 `nvrx_checkpointing.megatron.provider`; reference runs should not install the
 native integration.
+
+### Libraries saving complete state
+
+After distributed initialization, create a Native writer for the logical
+checkpoint root. Repeated initialization for the same group and root returns
+the same writer. All ranks initialize the same logical roots in the same
+order. Components with different shard structures use separate roots, even when
+they share a process group:
+
+```python
+import torch.distributed as dist
+from nvrx_checkpointing.megatron import save as native
+
+writer = native.initialize_checkpoint_writer(
+    dist.group.WORLD, checkpoint_root="/checkpoints/train",
+)
+
+
+def save_state(build_state, checkpoint_dir):
+    native.maybe_finalize_async_save(blocking=True)
+    native.save_state_dict_checkpoint(build_state(), checkpoint_dir, writer=writer)
+```
+
+The root stays the same across iterations; `checkpoint_dir` names the exact
+iteration directory. Initialization resolves peers, agrees one session ID and
+creates the rank-local writer. Save and finalization perform no distributed
+calls. The first complete save registers the shard structure; subsequent saves
+reuse it. A later change to shard keys, shapes, dtypes or placements raises a
+clear error. A different fixed structure uses a writer for another logical root.
+Tensor values and serialized common-state contents can change between saves.
+
+Megatron-Bridge selects native storage when the wheel is installed. Set
+`NVRX_CHECKPOINT_BACKEND=python` or `native` before its first backend lookup
+to select a backend explicitly. The selected backend stays fixed for the
+process. The Megatron launcher builds its state and uses the same Native save
+function without Megatron-LM source changes. Loading uses the existing reader;
+Native registration starts at the first complete save.
+
+Asynchronous applications use `native.NativeAsyncCallsQueue()` when the native
+backend is selected and their configured Python queue when the Python backend
+is selected. The Native queue accepts native requests and uses the package's
+pending save and executor. Its future reports the daemon's global durability
+result. Local polling runs publication callbacks on the calling thread after
+that result arrives. Native polling performs no distributed collectives.
+Applications synchronize any callbacks that use collectives; Bridge owns its
+publication and barrier handling. Drain outstanding writes before rebuilding
+cached state views.
+
+Before initializing the writer, applications can configure rank-ordered hosts:
+
+```python
+from nvrx_checkpointing.peers import OrderedPeers, set_ordered_peers
+
+set_ordered_peers(
+    OrderedPeers(("node-a", "node-b"), ranks_per_peer=4), process_group=dist.group.WORLD,
+)
+```
+
+Applications can instead discover and configure actual group hosts explicitly:
+
+```python
+from nvrx_checkpointing.peers import detect_peers_from_process_group
+
+detect_peers_from_process_group(dist.group.WORLD)
+```
+
+Peer configuration, lookup and group discovery require a concrete process
+group. Groups have independent topology, and every participating rank uses the
+same host ordering. Writer initialization uses covering scheduler or launcher
+metadata for WORLD and invokes explicit group discovery when that metadata does
+not describe its ranks. Host ranks are contiguous and equally sized. Resolved
+host ordering stays fixed for the process lifetime.

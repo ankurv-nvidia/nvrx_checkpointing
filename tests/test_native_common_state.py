@@ -7,6 +7,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import pickle
+import pickletools
 import time
 from typing import TYPE_CHECKING
 
@@ -70,6 +72,56 @@ def _assert_common_state_layout(checkpoint_dir: Path, expected_capacity: int) ->
     assert index.index is None
     assert info.relative_path == "__0_0.distcp"
     assert info.length == expected_capacity
+
+
+def test_daemon_keeps_distinct_sessions_for_the_same_rank(tmp_path: Path) -> None:
+    roots = []
+    for session_id, size in [(2020, 4), (2021, 8)]:
+        expected = torch.arange(size, dtype=torch.float32) + session_id
+        key = f"weight{session_id}"
+        root = checkpoint.model_state.create_root(session_id, 0, 1, ["localhost"], 1)
+        roots.append(root)
+        root.register_state_dict({key: expected})
+        root.finalize_registry()
+        assert root.snapshot_size == expected.numel() * expected.element_size()
+        target = tmp_path / str(session_id)
+        root.save_async(1, target)
+        root.wait_for_async_completion()
+        checkpoint.wait_for_ckpt_finalize(session_id, 1)
+
+        metadata = dcp.FileSystemReader(target).read_metadata()
+        assert set(metadata.state_dict_metadata) == {key}
+        loaded = {key: torch.zeros_like(expected)}
+        dcp.load(loaded, checkpoint_id=target)
+        assert torch.equal(loaded[key], expected)
+
+
+def test_daemon_metadata_uses_portable_layout_reducer(tmp_path: Path) -> None:
+    class LayoutRestrictedUnpickler(pickle.Unpickler):
+        def find_class(self, module: str, name: str) -> object:
+            if module == "torch" and isinstance(getattr(torch, name, None), torch.layout):
+                raise pickle.UnpicklingError(f"Refusing to unpickle disallowed class '{module}.{name}'")
+            return super().find_class(module, name)
+
+    session_id = 2010
+    expected = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    root = checkpoint.model_state.create_root(session_id, 0, 1, ["localhost"], 1)
+    root.register_state_dict({"weight": expected})
+    root.finalize_registry()
+
+    root.save_async(1, tmp_path)
+    root.wait_for_async_completion()
+    checkpoint.wait_for_ckpt_finalize(session_id, 1)
+    encoded = (tmp_path / ".metadata").read_bytes()
+    metadata = LayoutRestrictedUnpickler(io.BytesIO(encoded)).load()
+    assert metadata.state_dict_metadata["weight"].properties.layout == torch.strided
+    official_globals = {arg for op, arg, _ in pickletools.genops(pickle.dumps(torch.strided, protocol=2)) if op.name == "GLOBAL"}
+    metadata_globals = {arg for op, arg, _ in pickletools.genops(encoded) if op.name == "GLOBAL"}
+    assert official_globals <= metadata_globals
+
+    loaded = {"weight": torch.zeros_like(expected)}
+    dcp.load(loaded, checkpoint_id=str(tmp_path))
+    torch.testing.assert_close(loaded["weight"], expected)
 
 
 def test_daemon_embeds_fresh_common_state(tmp_path: Path) -> None:

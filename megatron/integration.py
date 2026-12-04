@@ -1,14 +1,7 @@
 # ruff: noqa: ANN401, PLC0415
 # Copyright (c) 2022-2023, NVIDIA CORPORATION.  All rights reserved.
 
-"""Minimal runtime integration for an unmodified Megatron-LM checkout.
-
-The native provider owns checkpoint saves, its rank-local durability queue,
-loads that do not require NVIDIA Resiliency Extension, and shared-memory
-registration. Provider selection is intentionally kept out of
-this module: callers that compare native with another provider can opt in to
-:mod:`nvrx_checkpointing.megatron.provider` before installing this module.
-"""
+"""Install native checkpointing into Megatron entrypoints."""
 
 from __future__ import annotations
 
@@ -40,8 +33,8 @@ def _read_metadata_uncached(strategy: Any) -> None:
         strategy = getattr(strategy, "base_strategy", None)
 
 
-def _install_load_registration() -> None:
-    """Coordinate native registration around Megatron's checkpoint load."""
+def _install_load_wrapper() -> None:
+    """Preserve quantized load templates and disable cached checkpoint metadata."""
     from megatron.core import dist_checkpointing  # type: ignore[import-not-found]
     from megatron.training import training as training_module  # type: ignore[import-not-found]
 
@@ -112,6 +105,9 @@ def _install_save_wrapper() -> None:
 
     @wraps(original_save_checkpoint)
     def save_checkpoint(*args: Any, **kwargs: Any) -> Any:
+        import torch.distributed as dist
+        from megatron.training.global_vars import get_args  # type: ignore[import-not-found]
+
         from . import save as native_save
 
         call = save_signature.bind(*args, **kwargs)
@@ -119,6 +115,7 @@ def _install_save_wrapper() -> None:
         values = call.arguments
         return native_save.save_checkpoint(
             native_save.SaveCheckpointArgs(
+                writer=native_save.initialize_checkpoint_writer(dist.group.WORLD, checkpoint_root=get_args().save),
                 iteration=values["iteration"],
                 model=values["model"],
                 optimizer=values["optimizer"],
@@ -143,7 +140,7 @@ def _install_save_wrapper() -> None:
 def install() -> None:
     """Install native checkpointing into the current Megatron process."""
     _install_async_queue_bindings()
-    _install_load_registration()
+    _install_load_wrapper()
     _install_save_wrapper()
     _install_save_timer_wrapper()
 

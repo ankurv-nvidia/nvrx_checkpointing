@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Resolve rank-ordered checkpoint peers from Slurm and NVRX metadata."""
+"""Configure checkpoint peers or resolve them from launch metadata and rank hosts."""
 
 from __future__ import annotations
 
@@ -17,10 +17,10 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class OrderedPeers:
-    """Checkpoint hosts ordered by launcher group rank.
+    """Checkpoint hosts ordered by their first participating rank.
 
-    ``peers[i]`` hosts the contiguous global-rank range beginning at
-    ``i * ranks_per_peer``. In particular, ``peers[0]`` hosts global rank 0.
+    ``peers[i]`` hosts the contiguous process-group rank range beginning at
+    ``i * ranks_per_peer``. In particular, ``peers[0]`` hosts group rank 0.
     """
 
     peers: tuple[str, ...]
@@ -65,7 +65,7 @@ def _expand_host_token(token: str) -> list[str]:
     match = re.search(r"\[([^\]]+)\]", token)
     if match is None:
         return [token]
-    prefix, ranges, suffix = token[:match.start()], match.group(1), token[match.end():]
+    prefix, ranges, suffix = token[: match.start()], match.group(1), token[match.end() :]
     values = []
     for part in ranges.split(","):
         part_match = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
@@ -163,6 +163,14 @@ class SlurmPeerResolver:
         """Return peers only when this allocation describes the full world."""
         nodes = _expand_slurm_nodelist(self.nodelist_spec)
         tasks_per_node = self._tasks_per_node()
+        launcher_covers_world = (
+            self.task_count == len(nodes)
+            and all(tasks == 1 for tasks in tasks_per_node)
+            and self.local_world_size > 0
+            and len(nodes) * self.local_world_size == world_size
+        )
+        if self.task_count != world_size and not launcher_covers_world:
+            return None
         if len(nodes) != len(tasks_per_node):
             raise RuntimeError(
                 f"SLURM_JOB_NODELIST {self.nodelist_spec!r} expands to {len(nodes)} nodes, but "
@@ -171,14 +179,10 @@ class SlurmPeerResolver:
         if self.task_count == world_size:
             if sum(tasks_per_node) != world_size:
                 raise RuntimeError(
-                    f"SLURM_TASKS_PER_NODE {self.tasks_per_node_spec!r} expands to {sum(tasks_per_node)} ranks, "
-                    f"expected {world_size}",
+                    f"SLURM_TASKS_PER_NODE {self.tasks_per_node_spec!r} expands to {sum(tasks_per_node)} ranks, expected {world_size}",
                 )
             return OrderedPeers(tuple(nodes), self._uniform_ranks_per_peer(tasks_per_node))
-        one_task_per_node = self.task_count == len(nodes) and all(tasks == 1 for tasks in tasks_per_node)
-        if one_task_per_node and self.local_world_size > 0 and len(nodes) * self.local_world_size == world_size:
-            return OrderedPeers(tuple(nodes), self.local_world_size)
-        return None
+        return OrderedPeers(tuple(nodes), self.local_world_size)
 
 
 @dataclass(frozen=True)
@@ -227,7 +231,7 @@ class NvrxCyclePeerResolver:
             try:
                 with self.path.open(encoding="utf-8") as handle:
                     data = json.load(handle)
-            except (OSError, json.JSONDecodeError):  # noqa: PERF203
+            except (OSError, json.JSONDecodeError):
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f"launcher cycle-info file {self.path} did not become readable") from None
                 time.sleep(1)
@@ -241,8 +245,7 @@ class NvrxCyclePeerResolver:
                     return data
                 if time.monotonic() >= deadline:
                     raise RuntimeError(
-                        f"launcher cycle-info file {self.path} remained at cycle {cycle}; "
-                        f"expected cycle {self.expected_cycle}",
+                        f"launcher cycle-info file {self.path} remained at cycle {cycle}; expected cycle {self.expected_cycle}",
                     )
                 time.sleep(1)
 
@@ -275,8 +278,7 @@ class NvrxCyclePeerResolver:
         group_rank = expected_group_rank if self.group_rank is None else self.group_rank
         if group_rank != expected_group_rank:
             raise RuntimeError(
-                f"launcher GROUP_RANK {group_rank} does not match global rank {rank} "
-                f"with {ordered_peers.ranks_per_peer} ranks per node",
+                f"launcher GROUP_RANK {group_rank} does not match global rank {rank} with {ordered_peers.ranks_per_peer} ranks per node",
             )
         if not 0 <= group_rank < len(ordered_peers.peers):
             raise RuntimeError(
@@ -291,7 +293,7 @@ class NvrxCyclePeerResolver:
 
 
 def detect_environment_peers(rank: int, world_size: int) -> OrderedPeers | None:
-    """Resolve scheduler/launcher peers, or return ``None`` for a local run."""
+    """Resolve peers when scheduler or launcher metadata covers the whole world."""
     if world_size <= 0 or not 0 <= rank < world_size:
         raise ValueError(f"invalid distributed rank/world size: rank={rank}, world_size={world_size}")
     slurm = SlurmPeerResolver.from_environment()
@@ -300,9 +302,66 @@ def detect_environment_peers(rank: int, world_size: int) -> OrderedPeers | None:
     cycle = NvrxCyclePeerResolver.from_environment()
     if cycle:
         return cycle.resolve(rank, world_size)
-    if slurm or "SLURM_JOB_NODELIST" in os.environ:
-        raise RuntimeError(
-            "The Slurm allocation does not describe the whole world and NVRX_CURRENT_CYCLE_INFO is not set; "
-            "job-array runs must pass --ft-cycle-info-dir to ft_launcher",
-        )
     return None
+
+
+_configured_peers: dict[object, OrderedPeers] = {}
+_resolved_peers: dict[object, OrderedPeers] = {}
+
+
+def set_ordered_peers(ordered_peers: OrderedPeers | None, *, process_group: object) -> None:
+    """Configure a group's host ordering before its first resolution."""
+    if process_group is None:
+        raise TypeError("process_group must be a concrete process group")
+    if process_group in _resolved_peers:
+        if ordered_peers != _resolved_peers[process_group]:
+            raise RuntimeError("checkpoint peers are fixed after their first resolution")
+        return
+    if ordered_peers is None:
+        _configured_peers.pop(process_group, None)
+    else:
+        _configured_peers[process_group] = ordered_peers
+
+
+def get_ordered_peers(rank: int, world_size: int, process_group: object) -> OrderedPeers | None:
+    """Resolve configured or environment peers without distributed collectives."""
+    if process_group is None:
+        raise TypeError("process_group must be a concrete process group")
+    if world_size <= 0 or not 0 <= rank < world_size:
+        raise ValueError(f"invalid distributed rank/world size: rank={rank}, world_size={world_size}")
+    ordered_peers = _resolved_peers.get(process_group) or _configured_peers.get(process_group)
+    if ordered_peers is None:
+        import torch.distributed as dist  # noqa: PLC0415
+
+        if process_group is dist.group.WORLD:
+            ordered_peers = detect_environment_peers(rank, world_size)
+        if ordered_peers is None and world_size == 1:
+            ordered_peers = OrderedPeers(("localhost",), 1)
+    if ordered_peers is not None:
+        if len(ordered_peers.peers) * ordered_peers.ranks_per_peer != world_size:
+            raise ValueError(f"checkpoint peers do not cover world_size={world_size}: {ordered_peers}")
+        _resolved_peers[process_group] = ordered_peers
+    return ordered_peers
+
+
+def detect_peers_from_process_group(process_group: object) -> OrderedPeers:
+    """Gather and configure the group's contiguous, equally sized host ranks."""
+    if process_group is None:
+        raise TypeError("process_group must be a concrete process group")
+    rank, world_size = process_group.rank(), process_group.size()
+    if world_size <= 0 or not 0 <= rank < world_size:
+        raise ValueError(f"invalid distributed rank/world size: rank={rank}, world_size={world_size}")
+    if process_group not in _resolved_peers and process_group not in _configured_peers:
+        hostnames = [socket.gethostname()] * world_size
+        if world_size > 1:
+            import torch.distributed as dist  # noqa: PLC0415
+
+            if not dist.is_initialized():
+                raise RuntimeError("peer discovery requires initialized distributed communication")
+            dist.all_gather_object(hostnames, socket.gethostname(), group=process_group)
+        hosts = tuple(dict.fromkeys(hostnames))
+        ranks_per_peer = world_size // len(hosts)
+        if hostnames != [host for host in hosts for _ in range(ranks_per_peer)]:
+            raise RuntimeError("checkpoint ranks require contiguous equal-sized host groups")
+        set_ordered_peers(OrderedPeers(hosts, ranks_per_peer), process_group=process_group)
+    return get_ordered_peers(rank, world_size, process_group)

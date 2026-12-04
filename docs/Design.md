@@ -224,91 +224,137 @@ block-beta
 
 PyTorch DCP also writes the metadata file in the background, but by default copies the state dict to host memory on the calling thread. nvrx-python overlaps only the shard writes with training: its main thread builds the global plan over NCCL and, on every save, syncs the scalars and blobs, waits for the D2H copy, and on rank 0 gathers every rank's results and writes the metadata file while the other ranks wait.
 
-**The daemons' own network plane.** The daemons communicate asynchronously over TCP on the host. No checkpoint step uses the training process group, so ranks never enter a checkpoint collective, although the daemons share the host's CPU, memory bandwidth, PCIe and storage with training. On the save path only metadata crosses this network: registries and the global plan once per session, then each rank's status and blob sizes, from which the coordinator computes the metadata file's offsets and one verdict.
+**The daemons' own network plane.** The daemons communicate asynchronously over TCP on the host. Their persistence protocol uses this network independently of the training process group. Writer initialization uses the checkpoint process group to discover hosts when needed and agree one writer session. Native save and finalization perform no distributed calls; application adapters own their publication and barrier handling. The daemons share the host's CPU, memory bandwidth, PCIe and storage with training. On the save path only metadata crosses the daemon network: registries and the global plan once per session, then each rank's status and blob sizes, from which the coordinator computes the metadata file's offsets and one verdict.
 
 **Future work the design enables.** Fully asynchronous tensor capture removes the next optimizer step's wait for the D2H copy. Continuous in-memory checkpoints persist only some of the snapshots that finalize in daemon memory, so a rollback loses less work. Because out-of-proc daemons outlive the training processes, a restarted job can load from daemon memory instead of disk.
 
 # API Surface
 
-The sequencing of checkpointing and the API surface is divided into 3 main areas
+## Initialize a writer
 
-1. State-Dictionary Registration
-2. Save: Snapshot capture (Tensor, Blobs, Scalars etc) and durability guarantees
-3. Load: Recover from snapshots
-
-## State Registration
-
-### Preface: Pytorch/Megatron-LM : State-Dictionary
-
-Pytorch and megatron apis follow the model of preparing state-dictionary completely outside the visibility of the checkpointing module and have a single api to hand over that state-dictinary.
-
-This can often lead to the checkpointing module surfacing errors that could be traced back to the invalid or erroneous state-dictionary preparation.
-
-- State dictionary construction is very janky. No schema
-- Optimizer frequently rely on trampling over child-optimizer states thus causing confusion
-- State dictionary goes through multiple rounds of filtering and transformations in checkpointing code leading to unclear contract between Modules and checkpointing
-
-### Design Goals
-
-- Allow for "fill-in" state-dictionary preparation rather than a "hand-over"
-- easy to use api-wrappers for python (megatron-lm, pytorch) based state-dictionary registration for smoother integration.
-  - Support pytorch/megatron-lm bridges for DTensor, ShardedTensor metadata extraction.
-- Flexibility for future (possibly inference) based usage to populate a state-tree in-place directly from c++ or other frontend languages and register the supported types.
-  - Type-safe and faster
-  - Better construction and more meaninful errors around collisions, duplications etc
-- Future work: Capture Full fidelity tensor layout (sharding + replication) information.
+After distributed initialization, applications create a rank-local writer for
+one logical checkpoint root:
 
 ```python
-# First Registration
-# Happens after the load-checkpoint call
-root = nvrx_checkpointing.checkpoint.model_state.create_root()
-root.register_state_dict(state_dict)
-# Intended to signify that the state-dictionary structure wont change
-root.finalize_registry()
-# Finalize also warms up the SHMem-Queue and initiates a sync across all the ranks to infer the dedup-ing of replicated tensors.
+import torch.distributed as dist
+from nvrx_checkpointing.megatron import save as native
 
-...
-
-# Update State-dictionary
-
-# Happens as part of save_checkpoint
-# Captures the blobs and update the scalar values synchronously
-# Tensors are captured asynchronously
-root.register_state_dict(state_dict)
+writer = native.initialize_checkpoint_writer(
+    dist.group.WORLD, checkpoint_root="/checkpoints/train",
+)
 ```
 
-## Save Checkpoint: Megatron
+Both the concrete process group and `checkpoint_root` are required.
+Initialization resolves rank, world size and ordered peers, broadcasts one
+shared random session ID, and constructs the C++ writer. The writer is cached by
+process group and the root's string value. Repeated calls reuse it without
+another discovery or broadcast. Different roots initialize independent writers,
+including separate model components in the same group. The root identifies the
+logical stream and stays the same across iteration directories. All ranks in
+the group initialize the same logical roots in the same order.
+
+## Save a complete state dictionary
+
+Applications build the complete sharded state, including model, optimizer,
+scheduler and RNG state, and supply the exact checkpoint directory and writer:
 
 ```python
-# args compatible with save_checkpoint fn
-def _save_checkpoint_impl(save_args: SaveCheckpointArgs, started_at_ns: int) -> None:
-  # Wait for previous checkpoint to complete
-    maybe_finalize_async_save(blocking=True)
-
-  # update rng-state-blobs and hyper-parameters in state-dict
-
-  # register state-dictionary and capture blobs + scalars
-  root = register_state_dict(state_dict, iteration)
-
-  # async scalar, blob capture + async snapshot (tensor) capture and durability
-  root.save_async(iteration, checkpoint_dir)
-
-  # wait for scalar, blob capture to complete. Tensor snapshot continues ...
-  root.wait_for_deferred_save()
-
-  # For sync-checkpointing. Wait for everything to complete
-  if not getattr(args, "async_save", False):
-      checkpoint.wait_for_ckpt_finalize(_SESSION_ID, iteration)
-      finalize_fn()
-
-  # For async checkpointing. oncomplete finalize-fn
-  else:
-      future = _get_executor().submit(checkpoint.wait_for_ckpt_finalize, _SESSION_ID, iteration)
-      _pending = _PendingSave(future, finalize_fn)
-
+native.save_state_dict_checkpoint(
+    state_dict,
+    checkpoint_dir,
+    writer=writer,
+    async_save=False,
+    content_metadata=None,
+    verify_integrity=False,
+)
 ```
 
-## Load Checkpoint (TBD)
+The first complete save registers the shard structure. Later saves reuse that
+structure and update its tensor values and serialized common state. A change to
+shard keys, shapes, dtypes or placements raises a clear error; each writer has a
+fixed shard structure. Another logical root provides an independent writer for
+another fixed structure. `content_metadata` adds checkpoint content metadata to
+the supplied state. `verify_integrity=True` writes the rank-0 integrity manifest
+before that rank's publication callbacks.
+
+A synchronous save waits for durability and local integrity checks and returns
+`None`. An asynchronous save returns a request after staging. Its `future`
+tracks the daemon's global durability result. Future completion alone does not
+run publication callbacks. Native save and finalization perform no distributed
+lookup, reduction, broadcast or barrier.
+
+## Async completion and publication
+
+`NativeAsyncCallsQueue` adapts schedule, poll and close calls to Native's pending
+save. It accepts native requests. Drain the previous save before rebuilding
+cached state views, then attach publication callbacks to the new request:
+
+```python
+queue = native.NativeAsyncCallsQueue()
+queue.maybe_finalize_async_calls(blocking=True)
+request = native.save_state_dict_checkpoint(
+    build_state_dict(), checkpoint_dir, writer=writer, async_save=True,
+)
+request.add_finalize_fn(publish_checkpoint)
+queue.schedule_async_request(request)
+queue.maybe_finalize_async_calls()
+queue.close()
+```
+
+Nonblocking polling leaves an unfinished save pending. Once the local future
+observes global durability, polling runs callbacks on the calling thread.
+Native polling does not coordinate collective-bearing callbacks. Application
+adapters such as Bridge synchronize their own cross-rank publication and barrier
+handling. Native polling does not synchronize ranks or promise simultaneous queue
+emptiness.
+
+`close()` drains the save, runs its callbacks and shuts down the background
+executor. `close(abort=True)` discards pending publication callbacks and shuts
+down the executor without publishing the checkpoint.
+`get_num_unfinalized_calls()` reports local pending work. Callers
+without the queue adapter can use
+`native.maybe_finalize_async_save(blocking=True)` to drain directly. At most one
+save is pending in the process, and the next save waits for it to finalize.
+
+Python preparation errors propagate to the caller locally. The application
+owns failure handling across training ranks; the Native daemons propagate
+checkpoint persistence failures through their global durability result.
+
+## Peer topology
+
+Peer configuration, lookup and group discovery require a concrete process
+group. Groups have independent configuration, and all participating ranks use
+the same host ordering. Environment discovery needs only rank and world size.
+
+| API in `nvrx_checkpointing.peers` | Behavior |
+| --- | --- |
+| `detect_environment_peers(rank, world_size)` | Reads covering scheduler or launcher metadata and returns `None` when it cannot describe the world. |
+| `set_ordered_peers(ordered_peers, *, process_group)` | Configures an `OrderedPeers` value before the group's first resolution. Passing `None` as the peer value clears an unused override. |
+| `get_ordered_peers(rank, world_size, process_group)` | Returns and retains configured peers, covering environment metadata for WORLD, or localhost for a single rank. Returns `None` when discovery is needed and performs no distributed collective. |
+| `detect_peers_from_process_group(process_group)` | Gathers rank hosts when needed, sets and returns `OrderedPeers`, and retains existing configuration. |
+
+Before initializing a writer, applications can configure peers manually or call
+the detector collectively:
+
+```python
+from nvrx_checkpointing.peers import detect_peers_from_process_group
+
+ordered_peers = detect_peers_from_process_group(dist.group.WORLD)
+```
+
+Writer initialization invokes this detector when the getter has no topology.
+Discovered host ranks are contiguous and equally sized. Resolved host ordering
+stays fixed for the process lifetime.
+
+## Megatron integration and load
+
+The Megatron launcher installs process-local save and completion bindings. Its
+save wrapper initializes the writer lazily for the configured output root, then
+`save_checkpoint(SaveCheckpointArgs(...))` builds Megatron's complete training
+state and calls the same writer-based save API used by Megatron-Bridge. This
+integration requires no Megatron-LM source changes. Checkpoint loading uses the
+existing Megatron/DCP reader and preserves quantized load templates. Native
+registration starts at the first complete save after loading or initialization.
 
 ## Future API Changes
 

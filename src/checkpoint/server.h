@@ -6,9 +6,11 @@
 #include <filesystem>
 #include <string_view>
 
+using QueueInitCallback = void (*)(void*, uint8_t);
+
 void RunServer(uint16_t index);
 void WaitForAllServersToSpinDown();
-void EnsureInprocServer(uint16_t index);
+void EnsureInprocServer(uint16_t index, QueueInitCallback callback = nullptr, void* callbackData = nullptr);
 
 using ServerSessionCallback = void (*)(void*                        cbData,
                                        checkpoint::ipc::SessionId   sessionId,

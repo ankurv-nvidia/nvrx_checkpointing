@@ -805,7 +805,12 @@ static void EmitTorchDtype(ByteBuffer& b, Tensor::DType dtype)
 { checkpoint::distcp::PickleGlobal(b, "torch", checkpoint::distcp::DTypeName(dtype)); }
 
 static void EmitLayoutStrided(ByteBuffer& b)
-{ checkpoint::distcp::PickleGlobal(b, "torch", "strided"); }
+{
+    checkpoint::distcp::PickleGlobal(b, "torch.serialization", "_get_layout");
+    checkpoint::distcp::PickleBinunicode(b, "torch.strided");
+    PutU8(b, PickleTuple1Opcode);
+    PutU8(b, 'R');
+}
 
 static void EmitMemoryFormatContiguousEnum(ByteBuffer& b)
 {

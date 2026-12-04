@@ -54,6 +54,25 @@ class _CudaGraphModule(Enum):
     MOE_ROUTER = auto()
 
 
+@pytest.mark.parametrize("session_id", [0, 1 << 31, (1 << 32) - 2])
+def test_writer_session_identity_is_unsigned_and_read_only(session_id: int) -> None:
+    root = checkpoint.model_state.create_root(session_id, 0, 1, ["localhost"], 1)
+    assert type(root.session_id) is int
+    assert root.session_id == session_id
+    assert type(root.globalRank) is type(root.globalWorldSize) is int
+    assert (root.globalRank, root.globalWorldSize) == (0, 1)
+
+    root.register_state_dict({"weight": torch.arange(4, dtype=torch.float32)})
+    root.finalize_registry()
+    root.wait_for_async_completion()
+
+    assert root.session_id == session_id
+    assert (root.globalRank, root.globalWorldSize) == (0, 1)
+    with pytest.raises(AttributeError):
+        root.session_id = 1
+    assert root.session_id == session_id
+
+
 class _StorageLessQuantizedTensor(torch.Tensor):
     dequantized: ClassVar[list[weakref.ReferenceType[torch.Tensor]]] = []
 
@@ -636,6 +655,107 @@ def test_register_state_dict_accepts_factory_shards_inside_nested_lists(tmp_path
     dcp.load(loaded, checkpoint_id=str(tmp_path))
     torch.testing.assert_close(loaded[fc1_key], torch.cat([half.data for half in swiglu_halves]))
     torch.testing.assert_close(loaded[f"{in_proj.key}.z"], in_proj.data)
+
+
+def _mixed_optimizer_shards(offset: float) -> tuple[dict, str, torch.Tensor]:
+    key = "mimo.images.chained_0.optimizer.state.fp32_param.decoder.mlp.linear_fc1.weight"
+    data = torch.arange(16, dtype=torch.float32).reshape(2, 8) + offset
+    first_layer = ShardedTensor.from_rank_offsets(key, data[0], (0, 0, 2), prepend_axis_num=1)
+    halves = [
+        ShardedTensor.from_rank_offsets(key, data[1, half * 4 : (half + 1) * 4], (0, 1, 2), (1, half, 2), prepend_axis_num=1)
+        for half in range(2)
+    ]
+    empty = []
+    state = {"optimizer": {"fp32_from_fp16_params": {0: [first_layer, [halves[0], empty, [halves[1]]], empty]}}}
+    return state, key, data
+
+
+def test_register_state_dict_accepts_mixed_nested_optimizer_shards() -> None:
+    root = _create_root()
+    state, _, data = _mixed_optimizer_shards(0.0)
+
+    root.register_state_dict(state)
+    root.finalize_registry()
+
+    assert root.snapshot_size == data.numel() * data.element_size()
+
+
+def test_register_state_dict_rejects_cyclic_tensor_lists() -> None:
+    root = _create_root()
+    state = [ShardedTensor.from_rank_offsets("weight", torch.arange(4, dtype=torch.float32))]
+    state.append(state)
+    root.register_state_dict({"weight": state})
+
+    with pytest.raises(RuntimeError, match="Cyclic list in checkpoint state"):
+        _ = root.snapshot_size
+
+
+def test_mixed_nested_optimizer_shards_roundtrip(tmp_path: Path) -> None:
+    session_id = next(_SESSION_IDS)
+    root = checkpoint.model_state.create_root(session_id, 0, 1, ["localhost"], 1)
+    initial, _, _ = _mixed_optimizer_shards(0.0)
+    root.register_state_dict(initial)
+    root.finalize_registry()
+    refreshed, key, expected = _mixed_optimizer_shards(10.0)
+    root.register_state_dict(refreshed)
+    checkpoint_dir = tmp_path / "iter_0000001"
+
+    assert root.snapshot_size == expected.numel() * expected.element_size()
+    root.save_async(1, checkpoint_dir)
+    root.wait_for_async_completion()
+    checkpoint.wait_for_ckpt_finalize(session_id, 1)
+
+    loaded = {key: torch.zeros_like(expected)}
+    dcp.load(loaded, checkpoint_id=str(checkpoint_dir))
+    torch.testing.assert_close(loaded[key], expected)
+
+
+@pytest.mark.parametrize(
+    ("representation", "container_key"),
+    [("tensor", "weight"), ("tensor", "weight_alias"), ("list", "weight"), ("factory", "weight"), ("factory", "weight_alias")],
+)
+def test_nested_shards_use_absolute_checkpoint_keys(tmp_path: Path, representation: str, container_key: str) -> None:
+    def state(offset: float) -> tuple[dict, dict[str, torch.Tensor]]:
+        weight = torch.arange(8, dtype=torch.float32).reshape(2, 4) + offset
+        momentum = weight + 100
+        score = torch.tensor([offset])
+
+        def shards(key: str, data: torch.Tensor, *_args: object) -> list[ShardedTensor]:
+            return [ShardedTensor.from_rank_offsets(key, data[row : row + 1], (0, row, 2)) for row in range(2)]
+
+        if representation == "tensor":
+            value = ShardedTensor.from_rank_offsets("weight", weight)
+        elif representation == "list":
+            value = shards("weight", weight)
+        else:
+            value = ShardedTensorFactory(key="weight", data=weight, build_fn=shards, merge_fn=None)
+        state_dict = {
+            "model": {container_key: value},
+            "optimizer": {"state": {0: {"exp_avg": ShardedTensor.from_rank_offsets("optimizer.state.exp_avg.weight", momentum)}}},
+            "metrics": {"score": score},
+        }
+        expected = {"weight": weight, "optimizer.state.exp_avg.weight": momentum, "metrics.score": score}
+        return state_dict, expected
+
+    session_id = next(_SESSION_IDS)
+    root = checkpoint.model_state.create_root(session_id, 0, 1, ["localhost"], 1)
+    initial, _ = state(0.0)
+    root.register_state_dict(initial)
+    root.finalize_registry()
+
+    for iteration in (1, 2):
+        refreshed, expected = state(float(iteration * 10))
+        root.register_state_dict(refreshed)
+        target = tmp_path / f"iter_{iteration:07d}"
+        root.save_async(iteration, target)
+        root.wait_for_async_completion()
+        checkpoint.wait_for_ckpt_finalize(session_id, iteration)
+        metadata = dcp.FileSystemReader(target).read_metadata()
+        assert set(metadata.state_dict_metadata) == set(expected)
+        loaded = {key: torch.zeros_like(value) for key, value in expected.items()}
+        dcp.load(loaded, checkpoint_id=target)
+        for key, value in expected.items():
+            torch.testing.assert_close(loaded[key], value)
 
 
 @pytest.mark.parametrize("replica_id", [1, (0, 3, 0)])
