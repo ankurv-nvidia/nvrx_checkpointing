@@ -407,7 +407,7 @@ def _checkpoint_settings(args: object, save_args: SaveCheckpointArgs) -> object:
 
 
 def _write_train_state(contents: dict, path: Path) -> None:
-    """Publish one complete TrainState file."""
+    """Publishes one complete TrainState file."""
     with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
         temporary = Path(stream.name)
         try:
