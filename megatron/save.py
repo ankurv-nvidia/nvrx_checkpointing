@@ -57,7 +57,8 @@ class CheckpointWriter:
     def __init__(self, session_id: int) -> None:
         self.peers, rank, world_size = detect_peers()
         self.session_id = session_id
-        self.root = checkpoint.model_state.create_root(self.session_id, rank, world_size)
+        self.root = checkpoint.model_state.create_root(self.session_id, rank, world_size, **self.peers.checkpoint_args())
+        self.snapshot_id: int | None = None
 
 
 @dataclass
@@ -123,7 +124,7 @@ def _checkpoint_span(name: str, iteration: int) -> AbstractContextManager[object
     )
 
 
-def save_state_dict_checkpoint(  # noqa: PLR0913
+def save_state_dict_checkpoint(  # noqa: PLR0913, PLR0917
     state_dict: dict,
     checkpoint_dir: str | Path,
     snapshot_id: int,
@@ -137,7 +138,7 @@ def save_state_dict_checkpoint(  # noqa: PLR0913
     if content_metadata is not None:
         state_dict = {**state_dict, _CONTENT_METADATA_KEY: content_metadata}
     writer = getattr(save_state_dict_checkpoint, "writer", None) or CheckpointWriter(0)
-    save_state_dict_checkpoint.writer = writer  # type: ignore
+    save_state_dict_checkpoint.writer = writer  # pyright: ignore[reportFunctionMemberAccess]
     root = writer.root
     with preserve_quantized_tensors():
         sharded_part, common = save_preprocess(state_dict, validate_access_integrity=False)
@@ -148,7 +149,7 @@ def save_state_dict_checkpoint(  # noqa: PLR0913
                 torch.save([common], buffer)
                 captured[_DCP_COMMON_STATE_KEY] = buffer.getvalue()
     root.register_state_dict(captured)
-    if writer.snapshot_id == 0:
+    if writer.snapshot_id is None:
         root.finalize_registry()
         root.wait_for_async_completion()
     writer.snapshot_id = snapshot_id
@@ -221,13 +222,14 @@ def _timestamp() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
-def save_checkpoint(save_args: SaveCheckpointArgs, *, writer: CheckpointWriter) -> None:  # noqa: C901, PLR0915
+def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR0915
     """Build and save Megatron's current training state through native checkpointing."""
     with _checkpoint_span("nvrx.checkpoint.save", save_args.iteration) as span:
         try:
             with assert_cuda_memory_unchanged(span):
                 iteration = save_args.iteration
-                rank = writer.root.globalRank
+                args = get_args()
+                rank = args.rank
                 with _checkpoint_span("nvrx.checkpoint.prepare", iteration):
                     with _checkpoint_span("nvrx.checkpoint.wait_previous", iteration):
                         wait_started_at = None
@@ -245,7 +247,6 @@ def save_checkpoint(save_args: SaveCheckpointArgs, *, writer: CheckpointWriter) 
                             print_rank_0(f"Took {wait_milliseconds:.3f} ms")
 
                     with _checkpoint_span("megatron.checkpoint.save.state_dict", iteration):
-                        args = get_args()
                         metadata = _build_sharded_state_dict_metadata(args, dp_cp_group=save_args.dp_cp_group)
                         if args.use_distributed_optimizer:
                             print_rank_0(

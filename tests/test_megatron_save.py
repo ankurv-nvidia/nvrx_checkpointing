@@ -30,18 +30,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
 
-class _WriterNamespace:
-    def __init__(self, rank: int = 0, world_size: int = 1) -> None:
-        self._rank = rank
-        self._world_size = world_size
-
-    def rank(self) -> int:
-        return self._rank
-
-    def size(self) -> int:
-        return self._world_size
-
-
 def _module(name: str, **attributes: object) -> ModuleType:
     module = ModuleType(name)
     module.__dict__.update(attributes)
@@ -108,7 +96,7 @@ def save(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType]:
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "assert_cuda_memory_unchanged", lambda _span: nullcontext())
     monkeypatch.setattr(module, "diagnose_checkpoint_server_failure", lambda _error: None)
-    module._test_writers = {}
+    monkeypatch.setattr(module, "detect_peers", lambda: (peers.OrderedPeers(("localhost",), 1), 0, 1))
     yield module
     module._pending = None
     if isinstance(module._executor, ThreadPoolExecutor):
@@ -125,17 +113,12 @@ def _queue(
     save._pending = save._PendingSave(future, finalize_fns=[finalize_fn])
 
 
-def _writer_for(save: ModuleType, namespace: object = None) -> object:
-    if namespace not in save._test_writers:
-        rank = namespace.rank() if isinstance(namespace, _WriterNamespace) else 0
-        size = namespace.size() if isinstance(namespace, _WriterNamespace) else 1
-        save._test_writers[namespace] = save.CheckpointWriter(
-            1000 + len(save._test_writers),
-            rank,
-            size,
-            ordered_peers=peers.OrderedPeers(("localhost",), size),
-        )
-    return save._test_writers[namespace]
+def _writer_for(save: ModuleType) -> object:
+    writer = getattr(save.save_state_dict_checkpoint, "writer", None)
+    if writer is None:
+        writer = save.CheckpointWriter(0)
+        save.save_state_dict_checkpoint.writer = writer
+    return writer
 
 
 def _save_args(save: ModuleType, *args: object, **kwargs: object) -> object:
@@ -143,16 +126,14 @@ def _save_args(save: ModuleType, *args: object, **kwargs: object) -> object:
 
 
 def _submit_state(save: ModuleType, state: dict, directory: Path, **kwargs: object) -> Future[None]:
-    namespace = kwargs.pop("namespace", None)
-    writer = kwargs.pop("writer") if "writer" in kwargs else _writer_for(save, namespace)
-    request = save.save_state_dict_checkpoint(state, directory, writer=writer, async_save=True, **kwargs)
+    snapshot_id = kwargs.pop("snapshot_id", (_writer_for(save).snapshot_id or 0) + 1)
+    request = save.save_state_dict_checkpoint(state, directory, snapshot_id, async_save=True, **kwargs)
     assert request is save._pending
     return request.future
 
 
 def _save_iteration(save: ModuleType, iteration: int, **kwargs: object) -> None:
-    writer = kwargs.pop("writer") if "writer" in kwargs else _writer_for(save)
-    save.save_checkpoint(_save_args(save, iteration, object(), None, None, 0, **kwargs), writer=writer)
+    save.save_checkpoint(_save_args(save, iteration, object(), None, None, 0, **kwargs))
 
 
 def _record_tracker(save: ModuleType, monkeypatch: pytest.MonkeyPatch, events: list, event: object) -> None:
@@ -191,7 +172,14 @@ def retention(
 ) -> Generator[SimpleNamespace]:
     tracker = tmp_path / "latest_checkpointed_iteration.txt"
     tracker.write_text("100")
-    args = SimpleNamespace(save=tmp_path, save_retain_interval=10000, log_progress=True, use_distributed_optimizer=False, async_save=False)
+    args = SimpleNamespace(
+        rank=0,
+        save=tmp_path,
+        save_retain_interval=10000,
+        log_progress=True,
+        use_distributed_optimizer=False,
+        async_save=False,
+    )
     deleted: list[tuple[int, str, bool]] = []
     threads: list[threading.Thread] = []
     thread_type = threading.Thread
@@ -340,7 +328,8 @@ def test_nonzero_global_rank_does_not_publish_or_delete_checkpoints(
     save: ModuleType,
     retention: SimpleNamespace,
 ) -> None:
-    _save_iteration(save, 120, writer=SimpleNamespace(root=SimpleNamespace(globalRank=4)))
+    retention.args.rank = 4
+    _save_iteration(save, 120)
     retention.wait()
 
     assert retention.tracker.read_text() == "100"
@@ -440,10 +429,10 @@ def test_retention_waits_for_successful_durable_completion(
 
     if not async_save and failure:
         with pytest.raises(RuntimeError, match="failed during background execution") as raised:
-            save.save_checkpoint(save_args, writer=_writer_for(save))
+            save.save_checkpoint(save_args)
         assert str(raised.value.__cause__) == "checkpoint durability failed"
     else:
-        save.save_checkpoint(save_args, writer=_writer_for(save))
+        save.save_checkpoint(save_args)
     if async_save:
         _complete_async_retention_save(save, retention, future, waits.pop(), failure)
     retention.wait()
@@ -606,7 +595,7 @@ def test_async_finalize_wait_starts_after_client_send(
             future.set_result(fn(*args))
             return future
 
-    args = SimpleNamespace(use_distributed_optimizer=False, async_save=True, save=tmp_path)
+    args = SimpleNamespace(rank=0, use_distributed_optimizer=False, async_save=True, save=tmp_path)
     save_args = _save_args(
         save,
         iteration=40,
@@ -628,7 +617,7 @@ def test_async_finalize_wait_starts_after_client_send(
         lambda _session, _iteration: events.append("wait_for_finalize"),
     )
 
-    save.save_checkpoint(save_args, writer=_writer_for(save))
+    save.save_checkpoint(save_args)
 
     assert events == ["save_async", "client_send_complete", "submit_finalize_wait", "wait_for_finalize"]
 
@@ -668,7 +657,7 @@ def test_async_finalize_publishes_inside_its_iteration_span(
         yield
         events.append(f"exit {name}")
 
-    args = SimpleNamespace(use_distributed_optimizer=False, async_save=True, save=tmp_path)
+    args = SimpleNamespace(rank=0, use_distributed_optimizer=False, async_save=True, save=tmp_path)
     save_args = _save_args(save, 40, object(), None, None, 0)
     monkeypatch.setattr(save, "get_args", lambda: args)
     monkeypatch.setattr(save, "get_rng_state", lambda *_args, **_kwargs: {})
@@ -679,7 +668,7 @@ def test_async_finalize_publishes_inside_its_iteration_span(
     monkeypatch.setattr(save, "_executor", ImmediateExecutor())
     _record_tracker(save, monkeypatch, events, "publish 40")
     monkeypatch.setattr(save.checkpoint, "wait_for_ckpt_finalize", lambda _session, _iteration: None)
-    save.save_checkpoint(save_args, writer=_writer_for(save))
+    save.save_checkpoint(save_args)
     monkeypatch.setattr(save, "managed_span", managed_span)
 
     save.maybe_finalize_async_save(blocking=True)
@@ -725,7 +714,7 @@ def test_finalize_failure_preserves_tracker_and_prevents_success(
         assert (session, iteration) == (123, 40)
         raise finalize_error
 
-    args = SimpleNamespace(use_distributed_optimizer=False, async_save=async_save, save=tmp_path, save_retain_interval=10000)
+    args = SimpleNamespace(rank=0, use_distributed_optimizer=False, async_save=async_save, save=tmp_path, save_retain_interval=10000)
     save_args = _save_args(
         save,
         iteration=40,
@@ -745,13 +734,13 @@ def test_finalize_failure_preserves_tracker_and_prevents_success(
     monkeypatch.setattr(save.checkpointing_module, "_async_delete_checkpoint_impl", lambda *args: deleted.append(args), raising=False)
 
     if async_save:
-        save.save_checkpoint(save_args, writer=_writer_for(save))
+        save.save_checkpoint(save_args)
         with pytest.raises(RuntimeError) as error:
             save.maybe_finalize_async_save(blocking=True)
         assert error.value.__cause__ is finalize_error
     else:
         with pytest.raises(RuntimeError) as error:
-            save.save_checkpoint(save_args, writer=_writer_for(save))
+            save.save_checkpoint(save_args)
         assert error.value.__cause__ is finalize_error
     assert tracker.read_text() == "30"
     assert previous_payload.read_text() == "last successful checkpoint"
@@ -813,7 +802,7 @@ def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913,
         groups = {"tp_group": tp_group, "pp_group": pp_group, "dp_group": dp_group}
         events.append(("dataloader_state", iterator, iteration, save_path, groups))
 
-    args = SimpleNamespace(use_distributed_optimizer=False, async_save=False, save=tmp_path, dataloader_save=tmp_path)
+    args = SimpleNamespace(rank=0, use_distributed_optimizer=False, async_save=False, save=tmp_path, dataloader_save=tmp_path)
     save_args = _save_args(
         save,
         iteration=20,
@@ -847,11 +836,11 @@ def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913,
         checkpoint_writer.snapshot_id = 19
     public_save = save.save_state_dict_checkpoint
 
-    def submit(state: dict, directory: Path, *, writer: object, **kwargs: object) -> object:
-        assert writer is checkpoint_writer
-        return public_save(state, directory, writer=writer, **kwargs)
+    def submit(state: dict, directory: Path, snapshot_id: int, **kwargs: object) -> object:
+        return public_save(state, directory, snapshot_id, **kwargs)
 
     monkeypatch.setattr(save, "save_state_dict_checkpoint", submit)
+    submit.writer = checkpoint_writer
     _record_tracker(save, monkeypatch, events, "tracker")
     monkeypatch.setattr(
         save.checkpoint,
@@ -859,7 +848,7 @@ def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913,
         lambda _session, _iteration: events.append("wait_for_finalize"),
     )
 
-    save.save_checkpoint(save_args, writer=_writer_for(save))
+    save.save_checkpoint(save_args)
 
     expected_groups = {"tp_group": "tp", "pp_group": "pp", "dp_group": expected_dp_group}
     if supports_cp_group:
@@ -939,23 +928,44 @@ def writer(save: ModuleType, monkeypatch: pytest.MonkeyPatch) -> Generator[Simpl
     released.set()
 
 
-def test_checkpoint_writers_own_independent_snapshot_sequences(
+def test_state_dict_save_initializes_one_owner_and_uses_caller_snapshot_ids(
     save: ModuleType,
     writer: SimpleNamespace,
     tmp_path: Path,
 ) -> None:
-    first = _writer_for(save, _WriterNamespace())
-    second = _writer_for(save, _WriterNamespace())
-    assert first.root is writer.roots[0]
-    assert second.root is writer.roots[1]
-    assert first.snapshot_id == second.snapshot_id == 0
-
     state = {"weight": ShardedTensor.from_rank_offsets("weight", torch.ones(4))}
-    _submit_state(save, state, tmp_path / "first", writer=first).result(timeout=5)
-    save.maybe_finalize_async_save(blocking=True)
-    assert first.snapshot_id == 1
-    assert second.snapshot_id == 0
-    assert second.root.states == []
+    snapshot_ids = (0, 7, 11)
+    for snapshot_id in snapshot_ids:
+        save.save_state_dict_checkpoint(state, tmp_path / str(snapshot_id), snapshot_id)
+
+    assert len(writer.roots) == 1
+    assert _writer_for(save).root is writer.roots[0]
+    assert _writer_for(save).snapshot_id == snapshot_ids[-1]
+    assert writer.events.count("finalize") == 1
+    assert [event[1] for event in writer.events if isinstance(event, tuple) and event[0] == "save"] == [0, 7, 11]
+    assert writer.roots[0].identity == (0, 0, 1, {"peers": ["localhost"], "ranks_per_peer": 1})
+
+
+def test_state_dict_save_retries_failed_owner_initialization(
+    save: ModuleType,
+    writer: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    constructor = save.CheckpointWriter
+
+    def fail(_session_id: int) -> None:
+        raise OSError("writer allocation failed")
+
+    monkeypatch.setattr(save, "CheckpointWriter", fail)
+    with pytest.raises(OSError, match="writer allocation failed"):
+        save.save_state_dict_checkpoint({}, tmp_path, 0)
+    assert not hasattr(save.save_state_dict_checkpoint, "writer")
+    assert writer.roots == []
+
+    monkeypatch.setattr(save, "CheckpointWriter", constructor)
+    save.save_state_dict_checkpoint({}, tmp_path, 0)
+    assert len(writer.roots) == 1
 
 
 @pytest.mark.parametrize("async_save", [False, True])
@@ -965,7 +975,7 @@ def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_ap
     tmp_path: Path,
     async_save: bool,
 ) -> None:
-    args = SimpleNamespace(save=tmp_path, use_distributed_optimizer=False, async_save=async_save)
+    args = SimpleNamespace(rank=0, save=tmp_path, use_distributed_optimizer=False, async_save=async_save)
     save_args = _save_args(save, 40, object(), "optimizer", "scheduler", 99, train_data_iterator="loader")
     rng = {"cpu": "rng state"}
     rerun = {"counter": "rerun state"}
@@ -979,10 +989,11 @@ def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_ap
         assert kwargs["iteration"] == save_args.iteration
         return payload
 
-    def save_state(state: dict, directory: Path, **kwargs: object) -> object:
+    def save_state(state: dict, directory: Path, snapshot_id: int, **kwargs: object) -> object:
         assert state is payload
         assert directory == tmp_path / "iter_0000040"
-        assert kwargs == {"async_save": async_save, "writer": _writer_for(save)}
+        assert snapshot_id == save_args.iteration
+        assert kwargs == {"async_save": async_save}
         events.append("shared API")
         if async_save:
             save._pending = request = save._PendingSave(future)
@@ -999,7 +1010,7 @@ def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_ap
     _record_tracker(save, monkeypatch, events, "published")
     monkeypatch.setattr(save, "save_state_dict_checkpoint", save_state)
 
-    save.save_checkpoint(save_args, writer=_writer_for(save))
+    save.save_checkpoint(save_args)
 
     assert payload["num_floating_point_operations_so_far"] == save_args.num_floating_point_operations_so_far
     assert payload["content_metadata"] == {"version": 3}
@@ -1021,7 +1032,7 @@ def test_legacy_save_completes_omitted_runtime_state_after_loader_sidecar(
     tmp_path: Path,
     omitted: object,
 ) -> None:
-    args = SimpleNamespace(save=tmp_path, use_distributed_optimizer=False, async_save=False, no_save_rng=False)
+    args = SimpleNamespace(rank=0, save=tmp_path, use_distributed_optimizer=False, async_save=False, no_save_rng=False)
     generated = {"args": args, "model": "model state"}
     marker = []
     events = []
@@ -1049,9 +1060,11 @@ def test_legacy_save_completes_omitted_runtime_state_after_loader_sidecar(
         marker.append("sidecar captured")
         events.append("loader")
 
-    def save_state(state: dict, _directory: Path, *, async_save: bool, writer: object) -> None:
+    iteration = 8
+
+    def save_state(state: dict, _directory: Path, snapshot_id: int, *, async_save: bool) -> None:
         assert not async_save
-        assert writer is _writer_for(save)
+        assert snapshot_id == iteration
         captured.append(state)
         events.append("shared API")
 
@@ -1063,7 +1076,7 @@ def test_legacy_save_completes_omitted_runtime_state_after_loader_sidecar(
     monkeypatch.setattr(save, "save_state_dict_checkpoint", save_state)
     _record_tracker(save, monkeypatch, events, "published")
 
-    save.save_checkpoint(_save_args(save, 8, "model", None, None, 0, train_data_iterator="loader"), writer=_writer_for(save))
+    save.save_checkpoint(_save_args(save, 8, "model", None, None, 0, train_data_iterator="loader"))
 
     assert events == ["rng", "rerun", "generate", "loader", "forced rerun", "rng", "shared API", "published"]
     assert rerun_calls == [
@@ -1138,7 +1151,7 @@ def test_shared_submit_reuses_root_and_opaque_snapshot_ids(
         ("save", 2, tmp_path / "1"),
     ]
     session = writer.roots[0].identity[0]
-    assert 0 < session < (1 << 32) - 1
+    assert session == 0
     assert ("durable", session, 1) in writer.events
     assert ("durable", session, 2) in writer.events
     save.maybe_finalize_async_save(blocking=True)
@@ -1218,20 +1231,18 @@ def test_shared_submit_staging_failure_does_not_enqueue_a_writer(
     assert save._pending is None
 
 
-def test_initialized_writers_keep_distinct_sessions_and_object_values(
+def test_cached_writer_refreshes_object_values(
     save: ModuleType,
     writer: SimpleNamespace,
     tmp_path: Path,
 ) -> None:
-    groups = [_WriterNamespace(), _WriterNamespace()]
+    values = ("a" * 32, "b" * 32)
+    for index, payload in enumerate(values):
+        state = {"rng_state": ShardedObject("rng_state", {"payload": payload}, (1,), (0,))}
+        _submit_state(save, state, tmp_path / str(index)).result(timeout=5)
 
-    lengths = (10000, 0)
-    for index, group in enumerate(groups):
-        state = {"rng_state": ShardedObject("rng_state", {"payload": "x" * lengths[index]}, (1,), (0,))}
-        _submit_state(save, state, tmp_path / str(index), namespace=group).result(timeout=5)
-
-    assert [root.identity[0] for root in writer.roots] == [1000, 1001]
-    assert [root.states[0]["rng_state"].data for root in writer.roots] == [{"payload": "x" * length} for length in lengths]
+    assert len(writer.roots) == 1
+    assert [state["rng_state"].data for state in writer.roots[0].states] == [{"payload": value} for value in values]
 
 
 @pytest.mark.integration
@@ -1258,7 +1269,7 @@ def test_shared_submit_role_rng_shards_roundtrip_fixed_size_values(
             request = save.save_state_dict_checkpoint(
                 {**roles, "model_extra": unrelated},
                 target,
-                writer=_writer_for(save),
+                index,
                 async_save=True,
             )
             queue = save.NativeAsyncCallsQueue()
@@ -1285,31 +1296,93 @@ def test_shared_submit_role_rng_shards_roundtrip_fixed_size_values(
 
 @pytest.mark.integration
 @pytest.mark.skipif(os.environ.get("MEGATRON_NATIVE_RUN_SERVER_TESTS") != "1", reason="requires checkpoint-server IPC support")
-def test_shared_submit_refreshes_common_values_without_rotating_root(
+def test_state_dict_api_roundtrips_complete_async_snapshots(  # noqa: PLR0915
     save: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     find_spec = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *args: None if name == "megatron" else find_spec(name, *args))
-    monkeypatch.setattr(save, "save_preprocess", lambda state, **_kwargs: ({"model": state["model"]}, state["common"]))
+    prepared = []
+
+    def preprocess(state: dict, *, validate_access_integrity: bool) -> tuple[dict, dict]:
+        assert not validate_access_integrity
+        prepared.append(state)
+        sharded = {key: state[key] for key in ("model", "optimizer", "rng_state")}
+        common = {key: value for key, value in state.items() if key not in sharded}
+        return sharded, common
+
+    monkeypatch.setattr(save, "save_preprocess", preprocess)
+    queue = save.NativeAsyncCallsQueue()
+    published = []
     roots = []
-    for index, marker in enumerate(("a", "b", "c"), 1):
-        common = {"iteration": index, "payload": marker * 32}
-        weight = ShardedTensor.from_rank_offsets("weight", save.torch.ones(4) * index)
-        target = tmp_path / f"save{index}"
-        _submit_state(save, {"model": {"weight": weight}, "common": common}, target).result(timeout=30)
+    owner = threading.get_ident()
+    snapshot_ids = (0, 7, 11)
+    for index, snapshot_id in enumerate(snapshot_ids):
+        target = tmp_path / f"save{snapshot_id}"
+        tensors = {
+            "model.weight": torch.arange(8, dtype=torch.float32).reshape(2, 4) + index,
+            "model.bias": torch.arange(2, dtype=torch.float32) + index,
+            "optimizer.state.exp_avg.weight": torch.full((2, 4), float(index)),
+            "optimizer.state.exp_avg_sq.weight": torch.full((2, 4), float(index + 1)),
+            "optimizer.state.fp32_param.weight": torch.arange(8, dtype=torch.float32).reshape(2, 4) + index + 10,
+        }
+        shards = {key: ShardedTensor.from_rank_offsets(key, value) for key, value in tensors.items()}
+        rng = {"cpu_rng": torch.arange(8, dtype=torch.uint8) + index, "marker": chr(ord("a") + index) * 32}
+        rng_object = ShardedObject("rng_state", rng, (1,), (0,))
+        common = {"iteration": snapshot_id, "lr": 0.1 + index, "run": "fixed payload", "content_metadata": {"version": 3}}
+        payload = {
+            "model": {"weight": shards["model.weight"], "bias": shards["model.bias"]},
+            "optimizer": {
+                "state": {
+                    0: {"exp_avg": shards["optimizer.state.exp_avg.weight"], "exp_avg_sq": shards["optimizer.state.exp_avg_sq.weight"]},
+                },
+                "fp32_from_fp16_params": [[shards["optimizer.state.fp32_param.weight"]]],
+            },
+            "rng_state": rng_object,
+            **{key: value for key, value in common.items() if key != "content_metadata"},
+        }
+        request = save.save_state_dict_checkpoint(payload, target, snapshot_id, async_save=True, content_metadata={"version": 3})
+        assert request is save._pending
+        assert "content_metadata" not in payload
+        assert prepared[-1]["model"] is payload["model"]
         roots.append(_writer_for(save).root)
 
-        loaded = {save._DCP_COMMON_STATE_KEY: io.BytesIO()}
-        dcp.load(loaded, checkpoint_id=target)
-        actual = loaded[save._DCP_COMMON_STATE_KEY]
-        if isinstance(actual, io.BytesIO):
-            actual.seek(0)
-            actual = save.torch.load(actual, weights_only=False)
-        assert actual == [common]
+        snapshot = SimpleNamespace(target=target, tensors=tensors, rng_object=rng_object, common=common, rng=rng, snapshot_id=snapshot_id)
+
+        def publish(snapshot: SimpleNamespace = snapshot) -> None:
+            assert threading.get_ident() == owner
+            assert save._pending is None
+            metadata = dcp.FileSystemReader(snapshot.target).read_metadata()
+            assert set(metadata.state_dict_metadata) == {*snapshot.tensors, snapshot.rng_object.unique_key, save._DCP_COMMON_STATE_KEY}
+            loaded = {key: torch.zeros_like(value) for key, value in snapshot.tensors.items()}
+            loaded.update({snapshot.rng_object.unique_key: io.BytesIO(), save._DCP_COMMON_STATE_KEY: io.BytesIO()})
+            dcp.load(loaded, checkpoint_id=snapshot.target)
+            for key, value in snapshot.tensors.items():
+                torch.testing.assert_close(loaded[key], value, rtol=0, atol=0)
+            for key in (snapshot.rng_object.unique_key, save._DCP_COMMON_STATE_KEY):
+                if isinstance(loaded[key], io.BytesIO):
+                    loaded[key].seek(0)
+                    loaded[key] = torch.load(loaded[key], weights_only=False)
+            assert loaded[save._DCP_COMMON_STATE_KEY] == [snapshot.common]
+            assert len(loaded[snapshot.rng_object.unique_key]) == 1
+            actual_rng = loaded[snapshot.rng_object.unique_key][0]
+            assert set(actual_rng) == set(snapshot.rng)
+            assert torch.equal(actual_rng["cpu_rng"], snapshot.rng["cpu_rng"])
+            assert actual_rng["marker"] == snapshot.rng["marker"]
+            published.append(snapshot.snapshot_id)
+
+        request.add_finalize_fn(publish)
+        queue.schedule_async_request(request)
+        assert len(published) == index
+        queue.maybe_finalize_async_calls(blocking=True)
+        assert published == list(snapshot_ids[: index + 1])
+        assert queue.get_num_unfinalized_calls() == 0
+        assert _writer_for(save).snapshot_id == snapshot_id
 
     assert all(root is roots[0] for root in roots)
+    assert len(prepared) == len(snapshot_ids)
+    queue.close()
 
 
 def test_prepared_save_preserves_payload_and_defers_caller_publication(
@@ -1338,7 +1411,7 @@ def test_prepared_save_preserves_payload_and_defers_caller_publication(
     request = save.save_state_dict_checkpoint(
         payload,
         tmp_path,
-        writer=_writer_for(save),
+        7,
         async_save=True,
         content_metadata={"version": 3},
         verify_integrity=True,
@@ -1369,7 +1442,7 @@ def test_prepared_sync_save_finishes_integrity_before_return(
 ) -> None:
     events = []
     monkeypatch.setattr(save.checkpoint_validation, "save_integrity_manifest", events.append, raising=False)
-    assert save.save_state_dict_checkpoint({}, tmp_path, writer=_writer_for(save), verify_integrity=True) is None
+    assert save.save_state_dict_checkpoint({}, tmp_path, 7, verify_integrity=True) is None
     assert writer.events[-1][0] == "durable"
     assert events == [tmp_path]
     assert save._pending is None
@@ -1435,7 +1508,7 @@ def test_load_preserves_quantized_templates_without_registering_or_reading_train
     else:
         assert wrapped() == (7, 50)
     assert save.checkpointing_module.generate_state_dict is generate
-    assert save._test_writers == {}
+    assert not hasattr(save.save_state_dict_checkpoint, "writer")
     assert events == ["checkpoint template"]
     assert active == []
 
@@ -1455,7 +1528,7 @@ def test_first_complete_save_registers_optimizer_created_after_load(
 
     assert save._wrap_load_checkpoint(load)() == (7, 50)
     assert events == []
-    assert save._test_writers == {}
+    assert not hasattr(save.save_state_dict_checkpoint, "writer")
     state["optimizer"] = {"exp_avg": ShardedTensor.from_rank_offsets("optimizer.exp_avg", torch.zeros(4))}
     _submit_state(save, state, tmp_path / "first-real-save").result(timeout=5)
     save.maybe_finalize_async_save(blocking=True)
@@ -1473,7 +1546,8 @@ def test_shared_save_uses_the_initialized_writer_identity_without_collectives(
     tmp_path: Path,
     rank: int,
 ) -> None:
-    checkpoint_writer = save.CheckpointWriter(12345, rank, 2, ordered_peers=peers.OrderedPeers(("localhost",), 2))
+    monkeypatch.setattr(save, "detect_peers", lambda: (peers.OrderedPeers(("localhost",), 2), rank, 2))
+    checkpoint_writer = _writer_for(save)
     root = checkpoint_writer.root
     integrity = []
     monkeypatch.setattr(save.checkpoint_validation, "save_integrity_manifest", integrity.append, raising=False)
@@ -1484,13 +1558,13 @@ def test_shared_save_uses_the_initialized_writer_identity_without_collectives(
     for name in ("all_reduce", "broadcast_object_list", "all_gather_object", "barrier", "get_backend", "is_initialized"):
         monkeypatch.setattr(torch.distributed, name, forbidden)
     for index in range(2):
-        _submit_state(save, {}, tmp_path / str(index), writer=checkpoint_writer, verify_integrity=True).result(timeout=5)
+        _submit_state(save, {}, tmp_path / str(index), verify_integrity=True).result(timeout=5)
     save.maybe_finalize_async_save(blocking=True)
-    assert root.identity[:3] == (12345, rank, 2)
+    assert root.identity[:3] == (0, rank, 2)
     assert (save._DCP_COMMON_STATE_KEY in root.states[0]) is (rank == 0)
     assert writer.events.count("finalize") == 1
-    assert ("durable", 12345, 1) in writer.events
-    assert ("durable", 12345, 2) in writer.events
+    assert ("durable", 0, 1) in writer.events
+    assert ("durable", 0, 2) in writer.events
     assert integrity == ([tmp_path / "0", tmp_path / "1"] if rank == 0 else [])
 
 

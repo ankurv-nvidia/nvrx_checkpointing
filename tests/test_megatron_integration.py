@@ -6,19 +6,13 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib.util
-import random
 import sys
-from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
-import torch
 import torch.distributed as dist
-from nvrx_checkpointing import peers as native_peers
-from nvrx_checkpointing.peers import OrderedPeers
-from torch import multiprocessing
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -78,7 +72,7 @@ def test_optional_provider_args_are_composable(monkeypatch: pytest.MonkeyPatch) 
     assert provider.selected_provider(["--ckpt-provider", "native"]) == "native"
 
 
-def _load_integration(monkeypatch: pytest.MonkeyPatch, process_group: object = None) -> tuple[ModuleType, SimpleNamespace]:
+def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, SimpleNamespace]:
     calls = SimpleNamespace(
         init=[],
         finalize=[],
@@ -97,16 +91,7 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch, process_group: object = N
         registered_replica_ids=[],
         async_completions_waited=0,
         gc_collect=0,
-        writer=object(),
-        writer_error=None,
-        writer_initializations=[],
-        peer_lookups=[],
-        peer_detections=[],
-        topology=OrderedPeers(("localhost",), 1),
-        rank=0,
-        world_size=1,
     )
-    calls.process_group = process_group or SimpleNamespace(rank=lambda: calls.rank, size=lambda: calls.world_size)
 
     fake_package = ModuleType("nvrx_checkpointing")
     fake_package.__path__ = [str(REPO_ROOT)]
@@ -114,17 +99,6 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch, process_group: object = N
     fake_megatron_package.__path__ = [str(REPO_ROOT / "megatron")]
     fake_save = ModuleType("nvrx_checkpointing.megatron.save")
     fake_save.SaveCheckpointArgs = SimpleNamespace
-
-    def initialize_writer(session: int, rank: int, world_size: int, *, ordered_peers: OrderedPeers) -> object:
-        calls.writer_initializations.append((session, rank, world_size, ordered_peers))
-        if calls.writer_error is not None:
-            raise calls.writer_error
-        return calls.writer
-
-    fake_save.CheckpointWriter = initialize_writer
-    if process_group is None:
-        monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD=calls.process_group))
-        monkeypatch.setattr(dist, "is_initialized", lambda: True)
 
     def native_save_checkpoint(*args: Any, **kwargs: Any) -> str:
         calls.native_saves.append((args, kwargs))
@@ -290,16 +264,6 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch, process_group: object = N
     monkeypatch.setitem(sys.modules, spec.name, integration)
     spec.loader.exec_module(integration)
 
-    def get_peers(rank: int, size: int, process_group: object) -> OrderedPeers | None:
-        calls.peer_lookups.append((rank, size, process_group))
-        return calls.topology
-
-    def detect_peers(process_group: object) -> OrderedPeers:
-        calls.peer_detections.append(process_group)
-        return OrderedPeers(("localhost",), calls.process_group.size())
-
-    monkeypatch.setattr(integration, "get_ordered_peers", get_peers)
-    monkeypatch.setattr(integration, "detect_peers_from_process_group", detect_peers)
     integration.install()
 
     calls.dist_checkpointing = dist_checkpointing
@@ -318,7 +282,6 @@ def test_install_patches_only_native_call_sites(monkeypatch: pytest.MonkeyPatch)
 
     assert calls.init == [(3, "forkserver")]
     assert calls.finalize == [((True,), {"terminate": True})]
-    assert calls.writer_initializations == []
     assert calls.restart_module.reset_persistent_async_worker("nvrx") == "reference-reset"
     integration_source = (REPO_ROOT / "megatron/integration.py").read_text()
     assert "megatron.training.arguments" not in integration_source
@@ -351,7 +314,7 @@ def test_training_save_forwards_constructed_groups(monkeypatch: pytest.MonkeyPat
     assert result == "native"
     assert len(calls.native_saves) == 1
     (save_args,), kwargs = calls.native_saves[0]
-    assert kwargs == {"writer": calls.writer}
+    assert kwargs == {}
     assert vars(save_args) == {
         "iteration": 10,
         "model": "model",
@@ -367,106 +330,21 @@ def test_training_save_forwards_constructed_groups(monkeypatch: pytest.MonkeyPat
         "cp_group": "cp",
         "rng_state_key_prefix": "grid.",
     }
-    session, rank, size, topology = calls.writer_initializations[0]
-    assert 1 <= session < (1 << 32) - 1
-    assert (rank, size, topology) == (0, 1, calls.topology)
-    assert calls.peer_lookups == [(0, 1, calls.process_group)]
 
 
-@pytest.mark.parametrize("rank", [0, 1])
-def test_writer_setup_agrees_session_once_and_reuses_it_across_directories(monkeypatch: pytest.MonkeyPatch, rank: int) -> None:
-    integration, calls = _load_integration(monkeypatch)
-    calls.rank, calls.world_size = rank, 2
-    calls.topology = OrderedPeers(("localhost",), 2)
-    broadcasts = []
+def test_save_wrapper_delegates_setup_to_the_native_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, calls = _load_integration(monkeypatch)
 
-    def session_id(low: int, high: int) -> int:
-        assert (low, high) == (1, (1 << 32) - 1)
-        return 12345
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("the launch wrapper delegates peer and writer setup")
 
-    def broadcast(session: list, *, src: int, group: object) -> None:
-        broadcasts.append((session[0], src, group))
-        session[0] = 12345
-
-    monkeypatch.setattr(integration, "SystemRandom", lambda: SimpleNamespace(randrange=session_id))
-    monkeypatch.setattr(dist, "get_global_rank", lambda group, index: 7 if group is calls.process_group and index == 0 else None)
-    monkeypatch.setattr(dist, "broadcast_object_list", broadcast)
+    for name in ("is_initialized", "broadcast_object_list", "all_gather_object"):
+        monkeypatch.setattr(dist, name, forbidden)
     calls.training_module.save_checkpoint(1, "model", None, None, 0)
     calls.args.save = "/another-step"
     calls.training_module.save_checkpoint(2, "model", None, None, 0)
 
-    assert broadcasts == [(12345 if rank == 0 else None, 7, calls.process_group)]
-    assert calls.writer_initializations == [(12345, rank, 2, calls.topology)]
-    assert calls.peer_lookups == [(rank, 2, calls.process_group)]
-    assert calls.peer_detections == []
-    assert [kwargs for _, kwargs in calls.native_saves] == [{"writer": calls.writer}] * 2
-
-
-def test_writer_setup_uses_explicit_discovery_when_peers_are_unresolved(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, calls = _load_integration(monkeypatch)
-    calls.topology = None
-    calls.training_module.save_checkpoint(1, "model", None, None, 0)
-    calls.training_module.save_checkpoint(2, "model", None, None, 0)
-    assert calls.peer_detections == [calls.process_group]
-    assert calls.writer_initializations[0][3] == OrderedPeers(("localhost",), 1)
-
-
-def test_writer_setup_requires_initialized_communication(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, calls = _load_integration(monkeypatch)
-    monkeypatch.setattr(dist, "is_initialized", lambda: False)
-    with pytest.raises(RuntimeError, match="initialized distributed communication"):
-        calls.training_module.save_checkpoint(1, "model", None, None, 0)
-    assert calls.writer_initializations == []
-    assert calls.native_saves == []
-
-
-def test_writer_setup_does_not_cache_a_failed_constructor(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, calls = _load_integration(monkeypatch)
-    calls.writer_error = OSError("writer allocation failed")
-    with pytest.raises(OSError, match="writer allocation failed"):
-        calls.training_module.save_checkpoint(1, "model", None, None, 0)
-    assert calls.native_saves == []
-    calls.writer_error = None
-    calls.training_module.save_checkpoint(2, "model", None, None, 0)
-    first, second = calls.writer_initializations
-    assert first[1:] == second[1:] == (0, 1, calls.topology)
-    assert len(calls.native_saves) == 1
-
-
-def _distributed_launcher_writer_probe(rank: int, rendezvous: str) -> None:
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
-    try:
-        with pytest.MonkeyPatch.context() as monkeypatch:
-            integration, calls = _load_integration(monkeypatch, dist.group.WORLD)
-            monkeypatch.setattr(integration, "get_ordered_peers", native_peers.get_ordered_peers)
-            monkeypatch.setattr(integration, "detect_peers_from_process_group", native_peers.detect_peers_from_process_group)
-            python_state, torch_state = random.getstate(), torch.get_rng_state()
-            calls.training_module.save_checkpoint(1, "model", None, None, 0)
-            assert random.getstate() == python_state
-            assert torch.equal(torch.get_rng_state(), torch_state)
-            session, group_rank, size, topology = calls.writer_initializations[0]
-            sessions = [None, None]
-            dist.all_gather_object(sessions, session)
-            assert sessions == [session, session]
-            assert (group_rank, size) == (rank, 2)
-            assert len(topology.peers) == 1
-            assert topology.ranks_per_peer == size
-
-            def forbidden(*_args: object, **_kwargs: object) -> None:
-                pytest.fail("a reused writer requires no setup collective")
-
-            monkeypatch.setattr(dist, "broadcast_object_list", forbidden)
-            monkeypatch.setattr(dist, "all_gather_object", forbidden)
-            calls.args.save = "/another-step"
-            calls.training_module.save_checkpoint(2, "model", None, None, 0)
-            assert len(calls.writer_initializations) == 1
-            assert [kwargs for _, kwargs in calls.native_saves] == [{"writer": calls.writer}] * 2
-    finally:
-        dist.destroy_process_group()
-
-
-def test_distributed_launcher_initializes_one_session_without_consuming_rng(tmp_path: Path) -> None:
-    multiprocessing.spawn(_distributed_launcher_writer_probe, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2, join=True)
+    assert [kwargs for _, kwargs in calls.native_saves] == [{}, {}]
 
 
 def test_train_does_not_register_state_without_a_load(monkeypatch: pytest.MonkeyPatch) -> None:
