@@ -312,6 +312,42 @@ function container {
     podman stop ${CONTAINER_NAME}-build
 }
 
+function locked_megatron_wheels {
+    python - "${MEGATRON_ROOT}/uv.lock" <<'PY'
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as stream:
+    packages = tomllib.load(stream)["package"]
+names = [
+    "apache-tvm-ffi",
+    "causal-conv1d",
+    "fla-core",
+    "flash-attn-4",
+    "flash-linear-attention",
+    "flashinfer-python",
+    "multi-storage-client",
+    "nvidia-cudnn-frontend",
+    "nvidia-cutlass-dsl",
+    "nvidia-cutlass-dsl-libs-base",
+    "nvidia-cutlass-dsl-libs-core",
+    "nvidia-cutlass-dsl-libs-cu13",
+    "nvidia-modelopt",
+    "nvidia-nvshmem-cu13",
+    "nvidia-resiliency-ext",
+    "opentelemetry-api",
+    "opentelemetry-sdk",
+    "quack-kernels",
+    "tilelang",
+    "tokenizers",
+    "transformers",
+]
+for name in names:
+    version, = {package["version"] for package in packages if package["name"] == name}
+    print(f"{name}=={version}")
+PY
+}
+
 function megatron {
     resolve_megatron_root
     _NVCC_VERSION=$(nvcc --version)
@@ -358,25 +394,36 @@ function megatron {
     # Installs keep a base image's NumPy, which packages such as its Numba cap.
     export UV_CONSTRAINT=$(mktemp)
     python -c 'import importlib.metadata as m; print("numpy==" + m.version("numpy"))' 2>/dev/null > "${UV_CONSTRAINT}" || true
-    printf '%s\n' 'tilelang==0.1.15' 'apache-tvm-ffi==0.1.12' 'flash-linear-attention==0.5.2' 'fla-core==0.5.2' >> "${UV_CONSTRAINT}"
-    local megatron_fa4 frontend_requirement nvshmem_requirement
+    local megatron_fa4 frontend_requirement nvshmem_requirement fla_requirement fla_patch
+    local upstream_patches="${MEGATRON_ROOT}/docker/patches"
+    local -a legacy_ssm=('tilelang==0.1.15' 'apache-tvm-ffi==0.1.12' 'flash-linear-attention==0.5.2' 'fla-core==0.5.2')
     megatron_fa4=$(python -c 'import sys, tomllib; extras = tomllib.load(open(sys.argv[1], "rb"))["project"]["optional-dependencies"]; print(next((r for r in extras["dev"] if r.startswith("flash-attn-4[")), ""))' \
         "${MEGATRON_ROOT}/pyproject.toml")
     frontend_requirement='nvidia-cudnn-frontend[cutedsl]==1.32.0'
     nvshmem_requirement='nvidia-nvshmem-cu13==3.8.0'
+    fla_requirement='fla-core==0.5.2'
+    fla_patch="${SCRIPT_DIR}/fla-triton.patch"
     if [[ -n "${megatron_fa4}" ]]; then
-        frontend_requirement='nvidia-cudnn-frontend[cutedsl]==1.33.0'
-        printf '%s\n' 'nvidia-cutlass-dsl==4.8.1' 'quack-kernels==0.6.5' >> "${UV_CONSTRAINT}"
+        locked_megatron_wheels >> "${UV_CONSTRAINT}"
+        frontend_requirement=$(sed -n 's/^nvidia-cudnn-frontend==/nvidia-cudnn-frontend[cutedsl]==/p' "${UV_CONSTRAINT}")
+        nvshmem_requirement=$(sed -n '/^nvidia-nvshmem-cu13==/p' "${UV_CONSTRAINT}")
+        fla_requirement=$(sed -n '/^fla-core==/p' "${UV_CONSTRAINT}")
+        fla_patch="${upstream_patches}/fla-triton-autotune.patch"
+        export UV_CONCURRENT_INSTALLS=1
+    else
+        printf '%s\n' "${legacy_ssm[@]}" >> "${UV_CONSTRAINT}"
     fi
     uv pip install "${frontend_requirement}"
     # uv pip does not read pyproject dependency overrides, so Megatron's list is passed explicitly.
     UV_OVERRIDES=$(mktemp)
-    python - "${MEGATRON_ROOT}/pyproject.toml" > "${UV_OVERRIDES}" <<'PY'
+    python - "${MEGATRON_ROOT}/pyproject.toml" "${megatron_fa4}" > "${UV_OVERRIDES}" <<'PY'
 import re
 import sys
 import tomllib
 
-replaced = {"transformer-engine", "nvidia-cudnn-frontend", "tilelang", "apache-tvm-ffi", "flash-linear-attention", "fla-core", "nvidia-nvshmem-cu13"}
+replaced = {"transformer-engine", "nvidia-cudnn-frontend", "nvidia-nvshmem-cu13"}
+if not sys.argv[2]:
+    replaced.update(("tilelang", "apache-tvm-ffi", "flash-linear-attention", "fla-core"))
 with open(sys.argv[1], "rb") as stream:
     requirements = tomllib.load(stream)["tool"]["uv"].get("override-dependencies", [])
 for requirement in requirements:
@@ -390,10 +437,12 @@ PY
         printf '%s\n' 'transformer-engine==2.21.0' >> "${UV_OVERRIDES}"
     fi
     printf '%s\n' "${frontend_requirement}" "${nvshmem_requirement}" >> "${UV_OVERRIDES}"
-    printf '%s\n' 'tilelang==0.1.15' 'apache-tvm-ffi==0.1.12' 'flash-linear-attention==0.5.2' 'fla-core==0.5.2' >> "${UV_OVERRIDES}"
     # The base FlashAttention-4 requires the image's quack-kernels release.
-    if [[ -z "${megatron_fa4}" ]] && python -c 'import importlib.metadata as m; m.version("quack-kernels")' 2>/dev/null; then
-        echo "quack-kernels; sys_platform == 'never'" >> "${UV_OVERRIDES}"
+    if [[ -z "${megatron_fa4}" ]]; then
+        printf '%s\n' "${legacy_ssm[@]}" >> "${UV_OVERRIDES}"
+        if python -c 'import importlib.metadata as m; m.version("quack-kernels")' 2>/dev/null; then
+            echo "quack-kernels; sys_platform == 'never'" >> "${UV_OVERRIDES}"
+        fi
     fi
     cat "${UV_OVERRIDES}"
 
@@ -406,7 +455,11 @@ PY
         read -r name url ref <<< "${spec}"
         git clone --quiet "${url}" "${name}"
         git -C "${name}" checkout --quiet "${ref}"
-        sed -i 's/-std=c++17/-std=c++20/g' "${name}/setup.py"
+        if [[ "${name}" == mamba && -f "${upstream_patches}/mamba-cxx20.patch" ]]; then
+            git -C "${name}" apply "${upstream_patches}/mamba-cxx20.patch"
+        else
+            sed -i 's/-std=c++17/-std=c++20/g' "${name}/setup.py"
+        fi
         grep -q -- '-std=c++20' "${name}/setup.py"
         FLASH_ATTN_CUDA_ARCHS="${NVTE_CUDA_ARCHS}" wheel_install "${name}" --override "${UV_OVERRIDES}"
         rm -rf "${name}"
@@ -415,8 +468,13 @@ PY
 
     # Megatron-LM builds without isolation, so a base without pybind11 first gets its declared build requirements.
     python -c 'import pybind11' 2>/dev/null || uv pip install -r <(python -c 'import sys, tomllib; print("\n".join(tomllib.load(open(sys.argv[1], "rb"))["build-system"]["requires"]))' "${MEGATRON_ROOT}/pyproject.toml")
-    uv pip install --no-build-isolation --override "${UV_OVERRIDES}" -e "${MEGATRON_ROOT}[training,dev,otel,te,ssm]"
+    local -a reinstall_fla=()
     if [[ -n "${megatron_fa4}" ]]; then
+        reinstall_fla=(--reinstall-package fla-core --reinstall-package flash-linear-attention)
+    fi
+    uv pip install --no-build-isolation --override "${UV_OVERRIDES}" "${reinstall_fla[@]}" -e "${MEGATRON_ROOT}[training,dev,otel,te,ssm]"
+    if [[ -n "${megatron_fa4}" ]]; then
+        python "${SCRIPT_DIR}/megatron_triton.py" "${MEGATRON_ROOT}/docker/common/triton_block_ptr_compat.py"
         # FlashAttention-2 owns the package namespace shared with the FlashAttention-4 wheel.
         python - <<'PY'
 from importlib.metadata import distribution
@@ -439,11 +497,14 @@ import flash_attn.cute
 assert Path(flash_attn.cute.__file__).resolve() == fa4_module.resolve(), "FlashAttention-4 import does not match its installed wheel"
 PY
     fi
-    FLA_PACKAGE_ROOT=$(python -c 'from importlib.metadata import distribution; d = distribution("fla-core"); assert d.version == "0.5.2", f"Unsupported fla-core version: {d.version}"; print(d.locate_file(""))')
-    if patch --batch --fuzz=0 --forward --dry-run -p1 -d "${FLA_PACKAGE_ROOT}" < "${SCRIPT_DIR}/fla-triton.patch"; then
-        patch --batch --fuzz=0 --forward -p1 -d "${FLA_PACKAGE_ROOT}" < "${SCRIPT_DIR}/fla-triton.patch"
+    FLA_PACKAGE_ROOT=$(python -c 'from importlib.metadata import distribution; import sys; d = distribution("fla-core"); assert "fla-core==" + d.version == sys.argv[1], d.version; print(d.locate_file(""))' "${fla_requirement}")
+    if patch --batch --fuzz=0 --forward --dry-run -p1 -d "${FLA_PACKAGE_ROOT}" < "${fla_patch}"; then
+        patch --batch --fuzz=0 --forward -p1 -d "${FLA_PACKAGE_ROOT}" < "${fla_patch}"
     else
-        patch --batch --force --fuzz=0 --reverse --dry-run -p1 -d "${FLA_PACKAGE_ROOT}" < "${SCRIPT_DIR}/fla-triton.patch"
+        patch --batch --force --fuzz=0 --reverse --dry-run -p1 -d "${FLA_PACKAGE_ROOT}" < "${fla_patch}"
+    fi
+    if [[ -n "${megatron_fa4}" ]]; then
+        python -c 'from fla.ops.cp.chunk_delta_h import merge_fwd_bwd_kernel'
     fi
     if [[ -n "${BASE_TRANSFORMER_ENGINE_VERSION}" ]]; then
         python -c 'import importlib.metadata as m, sys; actual = m.version("transformer-engine"); assert actual == sys.argv[1], (actual, sys.argv[1]); import transformer_engine.pytorch' \
@@ -451,8 +512,6 @@ PY
     fi
     # The CUTLASS DSL that Megatron-LM's packages bring must still serve FlashInfer.
     python -c 'import cutlass.cutlass_dsl as dsl, flashinfer, tilelang; dsl.CuteExperimentalDSL'
-    # Error :  TypeError: make_kwargs_wrapper() got an unexpected keyword argument 'map_dataclass_to_tuple'
-    # uv pip install --system --no-cache --break-system-packages --no-build-isolation "flash-attn-4>=4.0.0b11" nvidia-cutlass-dsl[cu13]
 
     # Keep the DeepEP HybridEP installation symmetric with Megatron-LM's CI image.
     DEEPEP_COMMIT=10d4dd7377d5bce900fbb4b80cce863764892b95
@@ -461,7 +520,7 @@ PY
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64/:${LD_LIBRARY_PATH:-}"
 
     uv pip install "${nvshmem_requirement}"
-    NVSHMEM_LIB_DIR=$(python -c 'from pathlib import Path; import nvidia.nvshmem; print(Path(next(iter(nvidia.nvshmem.__path__))) / "lib")')
+    NVSHMEM_LIB_DIR=$(python -c 'from importlib.metadata import distribution; print(distribution("nvidia-nvshmem-cu13").locate_file("nvidia/nvshmem/lib"))')
     pushd "${NVSHMEM_LIB_DIR}"
         ln -sf libnvshmem_host.so.3 libnvshmem_host.so
     popd
@@ -470,9 +529,14 @@ PY
     pushd DeepEP
         git fetch origin "${DEEPEP_COMMIT}"
         git checkout FETCH_HEAD
-        patch -p1 < "${SCRIPT_DIR}/deepep.patch"
-        # Backport deepseek-ai/DeepEP#564 for NVSHMEM 3.5 and newer.
-        patch -p1 < "${SCRIPT_DIR}/deepep-nvshmem.patch"
+        local deepep_patch
+        for deepep_patch in deepep.patch deepep-nvshmem.patch; do
+            if [[ -f "${upstream_patches}/${deepep_patch}" ]]; then
+                patch -p1 < "${upstream_patches}/${deepep_patch}"
+            else
+                patch -p1 < "${SCRIPT_DIR}/${deepep_patch}"
+            fi
+        done
     popd
 
     # DeepEP links only NCCL's GPUNetIO objects, so only the SendRecv kernels are generated.
