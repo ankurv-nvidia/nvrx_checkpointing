@@ -64,11 +64,11 @@ struct Message
         Unknown,
     };
 
-    struct Ping
-    { SessionId sessionId; };
+    // struct Ping
+    //{ SessionId sessionId; };
 
-    struct Shutdown
-    {};
+    // struct Shutdown
+    //{};
 
     struct ActivateSession
     {
@@ -139,8 +139,8 @@ struct Message
 
     // struct StateDataFragment {};
     using Header = std::variant<std::monostate,
-                                Ping,
-                                Shutdown,
+                                // Ping,
+                                // Shutdown,
                                 ActivateSession,
                                 FinalizeSession,
                                 ActivateSnapshot,
@@ -152,8 +152,8 @@ struct Message
                                 >;
 
     static_assert(std::is_same_v<std::monostate, std::variant_alternative_t<static_cast<size_t>(Type::Invalid), Header>>);
-    static_assert(std::is_same_v<Ping, std::variant_alternative_t<static_cast<size_t>(Type::Ping), Header>>);
-    static_assert(std::is_same_v<Shutdown, std::variant_alternative_t<static_cast<size_t>(Type::Shutdown), Header>>);
+    // static_assert(std::is_same_v<Ping, std::variant_alternative_t<static_cast<size_t>(Type::Ping), Header>>);
+    // static_assert(std::is_same_v<Shutdown, std::variant_alternative_t<static_cast<size_t>(Type::Shutdown), Header>>);
     static_assert(std::is_same_v<ActivateSession, std::variant_alternative_t<static_cast<size_t>(Type::ActivateSession), Header>>);
     static_assert(std::is_same_v<FinalizeSession, std::variant_alternative_t<static_cast<size_t>(Type::FinalizeSession), Header>>);
     static_assert(std::is_same_v<ActivateSnapshot, std::variant_alternative_t<static_cast<size_t>(Type::ActivateSnapshot), Header>>);
@@ -183,8 +183,8 @@ template <> struct fmt::formatter<checkpoint::ipc::Message::Header> : fmt::forma
         std::string_view typeStr = "Invalid";
         switch (static_cast<cipc::Message::Type>(hdr.index()))
         {
-        case cipc::Message::Type::Ping: typeStr = "Ping"; break;
-        case cipc::Message::Type::Shutdown: typeStr = "Shutdown"; break;
+        // case cipc::Message::Type::Ping: typeStr = "Ping"; break;
+        // case cipc::Message::Type::Shutdown: typeStr = "Shutdown"; break;
         case cipc::Message::Type::ActivateSession: typeStr = "ActivateSession"; break;
         case cipc::Message::Type::FinalizeSession: typeStr = "FinalizeSession"; break;
         case cipc::Message::Type::ActivateSnapshot: typeStr = "ActivateSnapshot"; break;

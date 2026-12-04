@@ -397,11 +397,7 @@ static void ValidateRoundTrip(StateTree const& localState, ByteStorage const& te
 
 void SaveCheckpointOnly(StateTree& tree, std::filesystem::path const& ckptDir)
 {
-    for (uint32_t i = 1; i <= NumSnapshots; i++)
-    {
-        SaveCheckpoint(tree, cipc::SnapshotId{i}, ckptDir);
-        WaitForCheckpointSave(tree);
-    }
+    for (uint32_t i = 1; i <= NumSnapshots; i++) { SaveCheckpoint(tree, cipc::SnapshotId{i}, ckptDir); }
 }
 
 static void RoundTripCallback(void*                        cbData,

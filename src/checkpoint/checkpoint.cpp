@@ -569,12 +569,6 @@ void SaveCheckpoint(StateTree const& snapshotRegistry, cipc::SnapshotId const& s
     writer.SendToServer(snapshotId, ckptPath);
 }
 
-void WaitForCheckpointSave(StateTree const& snapshotRegistry)
-{
-    auto& msgQueue = *CheckpointWriter::GetQueueState(snapshotRegistry)->queue;
-    for (size_t i = 0; i < msgQueue.SlotCount(); ++i) { msgQueue.Push({cipc::Message::Ping{}}, nullptr, 0); }
-}
-
 void FinalizeStateRegistry(StateTree& localRegistry)
 {
     if (!localRegistry.IsFinalized()) { localRegistry.FinalizeRegistry(); }

@@ -305,10 +305,6 @@ void Server::HandleMessage(cipc::Message::Header const& hdr, std::span<char cons
 {
     switch (static_cast<cipc::Message::Type>(hdr.index()))
     {
-    case cipc::Message::Type::Ping:
-    {
-        return;
-    }
     case cipc::Message::Type::ActivateSession:
     {
         auto const& hdr1 = std::get<cipc::Message::ActivateSession>(hdr);

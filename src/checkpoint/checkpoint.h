@@ -18,7 +18,6 @@ std::shared_ptr<StateTree> GetSnapshotRegistry(StateTree const& localRegistry);
 void SaveCheckpoint(StateTree const&                   snapshotRegistry,
                     checkpoint::ipc::SnapshotId const& snapshotId,
                     std::filesystem::path const&       ckptPath);
-void WaitForCheckpointSave(StateTree const& snapshotRegistry);
 
 void WaitForCkptFinalize(uint32_t sessionId, int64_t iteration);
 
