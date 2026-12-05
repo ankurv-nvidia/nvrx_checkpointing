@@ -137,6 +137,7 @@ struct Server
     private:
     uint16_t   _index{};
     std::mutex _mutex;
+    std::mutex _queueInitMutex;
 
     std::atomic<bool>            _stopRequested{false};
     std::vector<cipc::MsgQueue*> _msgQueue;
@@ -222,11 +223,6 @@ void Server::InitializeShm_(RankTopology const& topo, Rank rank, uint64_t snapsh
     auto const queueIndex    = cipc::QueueIndex(localRank, topo.ranksPerPeer, queueCount);
     auto const producerCount = cipc::QueueProducerCount(queueIndex, topo.ranksPerPeer, queueCount);
 
-    std::scoped_lock lock(_mutex);
-    if (_stopRequested) { throw std::runtime_error("Checkpoint service is stopping"); }
-    if (_msgQueue.size() <= queueIndex) { _msgQueue.resize(static_cast<size_t>(queueIndex) + 1); }
-    if (_msgQueue[queueIndex] != nullptr) { return; }
-
     auto queueSize = configuredSize / queueCount;
     if (configuredSize == 0)
     {
@@ -243,54 +239,72 @@ void Server::InitializeShm_(RankTopology const& topo, Rank rank, uint64_t snapsh
         slotCount = configuredSize != 0 ? cipc::ExplicitSizeDefaultSlotCount
                                         : cipc::MsgQueue::SlotCountForShmSize(queueSize, cipc::MsgQueue::DefaultSlotCount, producerCount);
     }
+
+    std::scoped_lock initLock(_queueInitMutex);
+
     queueSize = cipc::MsgQueue::DetectShmSize(
         cipc::Message::RequestChannelName(_index, queueIndex), queueSize, cipc::MinShmSize / queueCount, slotCount);
 
     std::latch         queueReady{1};
     std::exception_ptr initFailure;
-    _threads.emplace_back([this, queueIndex, numaNode, queueSize, slotCount, &queueReady, &initFailure] {
-        try
-        {
-            SetThreadName(fmt::format("ncs:svrq:{}", queueIndex).c_str());
-            BindThreadCpuToNumaNode(numaNode);
-            auto msgQueue = cipc::MsgQueue::Create(cipc::Message::RequestChannelName(_index, queueIndex), queueSize, slotCount);
-            if (numaNode >= 0)
-            {
-                auto region = msgQueue.GetShmDataRegion();
-                BindRegionToNumaNode(numaNode, region.data(), region.size());
-                std::fill(region.begin() + static_cast<std::ptrdiff_t>(msgQueue.HeaderSize()), region.end(), char{});
-            }
-            INFO("[{}] Checkpoint server started QueueSize={} Waiting for messages...", *this, queueSize);
-            std::fflush(stderr);
-            _msgQueue[queueIndex] = &msgQueue;
-            queueReady.count_down();
-            [&]() noexcept {
-                while (true) try
-                    {
-                        auto const [stop, hdr, buf] = msgQueue.BeginRead();
-                        if (stop)
-                        {
-                            std::scoped_lock lock1(_mutex);
-                            INFO("[{}] Stop requested. Shutting down server thread.", *this);
-                            _msgQueue[queueIndex] = nullptr;
-                            return;
-                        }
-                        // The slot returns to the writer even on a throw; a skipped EndRead
-                        // leaks it permanently and a saturated leak wedges the queue.
-                        try
-                        {
-                            HandleMessage(hdr, buf);
-                        } catch (std::exception const& e) { ERR("[{}] Exception handling message (slot released): {}", *this, e.what()); }
-                        msgQueue.EndRead();
 
-                    } catch (std::exception const& e) { ERR("[{}] Exception: {}", *this, e.what()); }
-            }();
-        } catch (...)
-        {
-            initFailure = std::current_exception();
-            queueReady.count_down();
-        }
-    });
+    {
+        std::scoped_lock lock(_mutex);
+        if (_stopRequested) { throw std::runtime_error("Checkpoint service is stopping"); }
+        if (_msgQueue.size() <= queueIndex) { _msgQueue.resize(static_cast<size_t>(queueIndex) + 1); }
+        if (_msgQueue[queueIndex] != nullptr) { return; }
+
+        _threads.emplace_back([this, queueIndex, numaNode, queueSize, slotCount, &queueReady, &initFailure] {
+            try
+            {
+                SetThreadName(fmt::format("ncs:svrq:{}", queueIndex).c_str());
+                BindThreadCpuToNumaNode(numaNode);
+                auto msgQueue = cipc::MsgQueue::Create(cipc::Message::RequestChannelName(_index, queueIndex), queueSize, slotCount);
+                if (numaNode >= 0)
+                {
+                    auto region = msgQueue.GetShmDataRegion();
+                    BindRegionToNumaNode(numaNode, region.data(), region.size());
+                    std::fill(region.begin() + static_cast<std::ptrdiff_t>(msgQueue.HeaderSize()), region.end(), char{});
+                }
+                INFO("[{}] Checkpoint server started QueueSize={} Waiting for messages...", *this, queueSize);
+                std::fflush(stderr);
+                {
+                    std::scoped_lock lock1(_mutex);
+                    if (_stopRequested) { throw std::runtime_error("Checkpoint service is stopping"); }
+                    _msgQueue[queueIndex] = &msgQueue;
+                }
+                queueReady.count_down();
+                [&]() noexcept {
+                    while (true) try
+                        {
+                            auto const [stop, hdr, buf] = msgQueue.BeginRead();
+                            if (stop)
+                            {
+                                std::scoped_lock lock1(_mutex);
+                                INFO("[{}] Stop requested. Shutting down server thread.", *this);
+                                _msgQueue[queueIndex] = nullptr;
+                                return;
+                            }
+                            // The slot returns to the writer even on a throw; a skipped EndRead
+                            // leaks it permanently and a saturated leak wedges the queue.
+                            try
+                            {
+                                HandleMessage(hdr, buf);
+                            } catch (std::exception const& e)
+                            {
+                                ERR("[{}] Exception handling message (slot released): {}", *this, e.what());
+                            }
+                            msgQueue.EndRead();
+
+                        } catch (std::exception const& e) { ERR("[{}] Exception: {}", *this, e.what()); }
+                }();
+            } catch (...)
+            {
+                initFailure = std::current_exception();
+                queueReady.count_down();
+            }
+        });
+    }
     queueReady.wait();
     if (initFailure) { std::rethrow_exception(initFailure); }
 }

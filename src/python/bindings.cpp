@@ -788,8 +788,10 @@ NB_MODULE(checkpoint, m)    // NOLINT
            nb::arg("peers"),
            nb::arg("ranks_per_peer") = 0,
            nb::arg("peers_per_node") = 1)
-        .def_prop_ro("globalRank", [](PythonStateTree const& self) { return self.SnapshotRegistry().GlobalRank(); })
-        .def_prop_ro("globalWorldSize", [](PythonStateTree const& self) { return self.SnapshotRegistry().GlobalWorldSize(); })
+        .def_prop_ro("session_id", [](PythonStateTree const& self) { return static_cast<uint32_t>(self.SnapshotRegistry().SessionId()); })
+        .def_prop_ro("globalRank", [](PythonStateTree const& self) { return static_cast<uint32_t>(self.SnapshotRegistry().GlobalRank()); })
+        .def_prop_ro("globalWorldSize",
+                     [](PythonStateTree const& self) { return static_cast<uint32_t>(self.SnapshotRegistry().GlobalWorldSize()); })
         .def_prop_rw(
             "startedAt",
             [](PythonStateTree const& self) { return self.SnapshotRegistry().startedAt.count(); },
