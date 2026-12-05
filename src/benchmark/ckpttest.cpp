@@ -613,9 +613,9 @@ TEST_CASE("FP8 E4M3 snapshots retain packed storage and write identical BF16 DCP
     std::filesystem::remove_all(quantizedDir);
     std::filesystem::remove_all(bf16Dir);
     checkpoint::distcp::WriteRankShard(quantizedDir, Rank{0}, quantizedTree, quantizedStorage);
-    checkpoint::distcp::WriteMetadata(quantizedDir, quantizedTree);
+    checkpoint::distcp::WriteMetadata(quantizedDir, quantizedTree, {});
     checkpoint::distcp::WriteRankShard(bf16Dir, Rank{0}, bf16Tree, bf16Storage);
-    checkpoint::distcp::WriteMetadata(bf16Dir, bf16Tree);
+    checkpoint::distcp::WriteMetadata(bf16Dir, bf16Tree, {});
 
     REQUIRE(ReadWholeFile(quantizedDir / "__0_0.distcp") == ReadWholeFile(bf16Dir / "__0_0.distcp"));
     REQUIRE(ReadWholeFile(quantizedDir / ".metadata") == ReadWholeFile(bf16Dir / ".metadata"));
@@ -704,9 +704,9 @@ TEST_CASE("MXFP8 snapshots retain packed storage and write identical BF16 DCP", 
     std::filesystem::remove_all(quantizedDir);
     std::filesystem::remove_all(bf16Dir);
     checkpoint::distcp::WriteRankShard(quantizedDir, Rank{0}, quantizedTree, quantizedStorage);
-    checkpoint::distcp::WriteMetadata(quantizedDir, quantizedTree);
+    checkpoint::distcp::WriteMetadata(quantizedDir, quantizedTree, {});
     checkpoint::distcp::WriteRankShard(bf16Dir, Rank{0}, bf16Tree, bf16Storage);
-    checkpoint::distcp::WriteMetadata(bf16Dir, bf16Tree);
+    checkpoint::distcp::WriteMetadata(bf16Dir, bf16Tree, {});
 
     REQUIRE(ReadWholeFile(quantizedDir / "__0_0.distcp") == ReadWholeFile(bf16Dir / "__0_0.distcp"));
     REQUIRE(ReadWholeFile(quantizedDir / ".metadata") == ReadWholeFile(bf16Dir / ".metadata"));
@@ -817,9 +817,9 @@ TEST_CASE("NVFP4 snapshots retain packed storage and write identical BF16 DCP", 
     std::filesystem::remove_all(quantizedDir);
     std::filesystem::remove_all(bf16Dir);
     checkpoint::distcp::WriteRankShard(quantizedDir, Rank{0}, quantizedTree, quantizedStorage);
-    checkpoint::distcp::WriteMetadata(quantizedDir, quantizedTree);
+    checkpoint::distcp::WriteMetadata(quantizedDir, quantizedTree, {});
     checkpoint::distcp::WriteRankShard(bf16Dir, Rank{0}, bf16Tree, bf16Storage);
-    checkpoint::distcp::WriteMetadata(bf16Dir, bf16Tree);
+    checkpoint::distcp::WriteMetadata(bf16Dir, bf16Tree, {});
 
     REQUIRE(ReadWholeFile(quantizedDir / "__0_0.distcp") == ReadWholeFile(bf16Dir / "__0_0.distcp"));
     REQUIRE(ReadWholeFile(quantizedDir / ".metadata") == ReadWholeFile(bf16Dir / ".metadata"));
@@ -875,12 +875,14 @@ TEST_CASE("state serialization preserves opaque tensor storage sizes", "[state][
     static_cast<void>(StateSerDes::ReadSessionId(header));
     static_cast<void>(StateSerDes::ReadTopology(header));
     REQUIRE(serdes::ReadTrivial<uint32_t>(header) == StateSerDes::WireMagic);
-    auto const     versionOffset = static_cast<size_t>(header.tellg());
-    auto           legacyBytes   = stream.str();
-    uint32_t const legacyVersion = 2;
-    std::memcpy(legacyBytes.data() + versionOffset, &legacyVersion, sizeof(legacyVersion));
-    std::istringstream legacy(legacyBytes);
-    CHECK_THROWS_AS(StateSerDes::Read(legacy), std::runtime_error);
+    auto const versionOffset = static_cast<size_t>(header.tellg());
+    for (uint32_t const legacyVersion : {2u, 7u, 8u})
+    {
+        auto legacyBytes = stream.str();
+        std::memcpy(legacyBytes.data() + versionOffset, &legacyVersion, sizeof(legacyVersion));
+        std::istringstream legacy(legacyBytes);
+        CHECK_THROWS_AS(StateSerDes::Read(legacy), std::runtime_error);
+    }
 }
 
 TEST_CASE("state serialization preserves compact tensor stride metadata", "[state][tier1]")
@@ -1135,6 +1137,249 @@ static std::string SerializedStateRegistry(StateTree const& tree)
     return serialized.str();
 }
 
+TEST_CASE("registry serialization retains scalar values types and replicas", "[state][planning][tier1]")
+{
+    StateTree                        tree(checkpoint::ipc::SessionId{17}, SingleRankTopo(0, 2));
+    std::array<StateNode::Scalar, 7> values{StateNode::Scalar(std::numeric_limits<int64_t>::min()),
+                                            StateNode::Scalar(std::numeric_limits<uint64_t>::max()),
+                                            StateNode::Scalar(0.25),
+                                            StateNode::Scalar(true),
+                                            StateNode::Scalar(uint8_t{1}),
+                                            StateNode::Scalar(-0.0),
+                                            StateNode::Scalar(false)};
+    for (size_t index = 0; index < values.size(); ++index)
+    {
+        values[index].replicas                                                      = {Rank{0}, Rank{1}};
+        tree.AddChild(StateNode::Handle::Root, fmt::format("scalar{}", index)).data = values[index];
+    }
+    tree.FinalizeRegistry();
+    std::ostringstream bytes;
+    StateSerDes::Write(bytes, tree, StateNode::Handle::Root);
+    std::istringstream input(bytes.str());
+    auto               restored = StateSerDes::Read(input);
+    auto const         cloned   = restored->Clone();
+    for (size_t index = 0; index < values.size(); ++index)
+    {
+        auto const  name  = fmt::format("scalar{}", index);
+        auto const& value = std::get<StateNode::Scalar>(restored->GetNode(restored->FindNodeByFQN(name)).data);
+        CHECK(value.GetType() == values[index].GetType());
+        CHECK(value == values[index]);
+        CHECK(value.replicas == (std::set<Rank>{Rank{0}, Rank{1}}));
+        CHECK(std::get<StateNode::Scalar>(cloned->GetNode(cloned->FindNodeByFQN(name)).data) == value);
+        CHECK(std::get<StateNode::Scalar>(tree.GetNode(tree.FindNodeByFQN(name)).data) == values[index]);
+    }
+    CHECK(values[3].GetType() != values[4].GetType());
+    CHECK(values[3].Cast<bool>());
+    CHECK(values[3].Cast<uint64_t>() == 1);
+    CHECK(values[4].Cast<bool>());
+    CHECK(input.peek() == std::char_traits<char>::eof());
+}
+
+TEST_CASE("checkpoint scalars occupy eight typed bytes beside opaque blobs", "[distcp][scalar][tier1]")
+{
+    auto const output = CkptDir("scalar_entries");
+    std::filesystem::remove_all(output);
+    StateTree tree(checkpoint::ipc::SessionId{18}, SingleRankTopo());
+    auto      add = [&](std::string_view name, StateNode::Scalar scalar) {
+        scalar.replicas                                   = {Rank{0}};
+        tree.AddChild(StateNode::Handle::Root, name).data = scalar;
+    };
+    add("a_unsigned", StateNode::Scalar(std::numeric_limits<uint64_t>::max()));
+    add("b_signed", StateNode::Scalar(std::numeric_limits<int64_t>::min()));
+    add("d_float", StateNode::Scalar(-0.0));
+    add("e_bool", StateNode::Scalar(true));
+    add("f_byte", StateNode::Scalar(uint8_t{255}));
+    ByteStorage storage(8);
+    std::memcpy(storage.data, "abcdefgh", 8);
+    tree.AddChild(StateNode::Handle::Root, "c_payload").data
+        = StateNode::DynamicSizeBlob{.replicas = {Rank{0}}, .handle = 0, .storageSize = 8};
+    tree.FinalizeRegistry();
+    checkpoint::distcp::WriteRankShard(output, Rank{0}, tree, storage);
+    checkpoint::distcp::WriteMetadata(output, tree, {});
+    auto const bytes = ReadWholeFile(output / "__0_0.distcp");
+    REQUIRE(bytes.size() == 48);
+    std::array<char, 48> expected{};
+    std::fill_n(expected.begin(), 8, static_cast<char>(0xff));
+    expected[15] = static_cast<char>(0x80);
+    std::memcpy(expected.data() + 16, "abcdefgh", 8);
+    expected[31] = static_cast<char>(0x80);
+    expected[32] = 1;
+    expected[40] = static_cast<char>(0xff);
+    CHECK(std::equal(bytes.begin(), bytes.end(), expected.begin()));
+    CHECK(std::filesystem::exists(output / "metadata.json"));
+#ifdef PHOENIX_VENV_PYTHON
+    auto const command
+        = fmt::format("{} -c \"import pickle; from pathlib import Path; p=Path(r'{}'); m=pickle.load(open(p/'.metadata','rb')); "
+                      "expected={{'a_unsigned':'uint64','b_signed':'int64','d_float':'float64','e_bool':'bool','f_byte':'uint64'}}; "
+                      "assert all(m.state_dict_metadata[k].nvrx_scalar_type==v for k,v in expected.items()); "
+                      "assert not hasattr(m.state_dict_metadata['c_payload'],'nvrx_scalar_type'); "
+                      "assert all(v.length==8 for v in m.storage_data.values())\"",
+                      PHOENIX_VENV_PYTHON,
+                      output.string());
+    REQUIRE(std::system(command.c_str()) == 0);
+#endif
+    StateTree structured(tree.SessionId(), tree.Topo());
+    tree.CloneInto(structured);
+    structured.AddChild(StateNode::Handle::Root, "__nvrx_native_state_rank_0__").data
+        = StateNode::DynamicSizeBlob{.replicas = {Rank{0}}, .handle = 0, .storageSize = 0};
+    checkpoint::distcp::WriteMetadata(output, structured, {});
+    CHECK_FALSE(std::filesystem::exists(output / "metadata.json"));
+    std::filesystem::remove_all(output);
+}
+
+TEST_CASE("capture planning balances scalar and replicated tensor owners", "[server][planning][tier1]")
+{
+    auto topology = SingleRankTopo(0, 2);
+    auto source   = std::make_shared<StateTree>(checkpoint::ipc::SessionId::Default, topology);
+    for (uint32_t rank = 0; rank < 2; ++rank)
+    {
+        AddShardedTensorLeaf(*source, "weight", Tensor::DType::Float32, {1}, Rank{rank}, uint64_t{rank} * 4);
+    }
+    StateNode::Scalar scalar(int64_t{99});
+    scalar.replicas                                           = {Rank{0}, Rank{1}};
+    source->AddChild(StateNode::Handle::Root, "counter").data = scalar;
+    Session session(nullptr, source->SessionId(), std::filesystem::path{}, topology);
+    session.HandleGlobalRegistry(source, {});
+    REQUIRE(session.sessionState.planningReady);
+    auto const& actual   = *session.sessionState.dedupedGlobalRegistry;
+    auto const& selected = std::get<StateNode::Scalar>(actual.GetNode(actual.FindNodeByFQN("counter")).data);
+    CHECK(selected.replicas == std::set<Rank>{Rank{0}});
+    CHECK(selected.Cast<int64_t>() == 99);
+    auto const& shards = std::get<DTensor>(actual.GetNode(actual.FindNodeByFQN("weight")).data).shards;
+    REQUIRE(shards.size() == 1);
+    CHECK(shards.begin()->rank == Rank{1});
+}
+
+TEST_CASE("registry merging preserves replicated scalar values", "[server][planning][tier1]")
+{
+    auto const     topology = SingleRankTopo(0, 3);
+    Session        session(nullptr, checkpoint::ipc::SessionId::Default, std::filesystem::path{}, topology);
+    std::set<Rank> expectedRanks;
+    for (uint32_t rank = 0; rank < 2; ++rank)
+    {
+        auto localTopology       = topology;
+        localTopology.rank       = Rank{rank};
+        auto              source = std::make_shared<StateTree>(session.sessionId, std::move(localTopology));
+        StateNode::Scalar scalar(int64_t{-57});
+        scalar.replicas                                           = {Rank{rank}};
+        source->AddChild(StateNode::Handle::Root, "counter").data = scalar;
+        source->FinalizeRegistry();
+
+        session.HandleLocalStateRegistry(Rank{rank}, source);
+
+        REQUIRE(session.sessionState.planningFailure.empty());
+        auto const& global = *session.sessionState.globalRegistry;
+        auto const& merged = std::get<StateNode::Scalar>(global.GetNode(global.FindNodeByFQN("counter")).data);
+        expectedRanks.insert(Rank{rank});
+        CHECK(merged.GetType() == scalar.GetType());
+        CHECK(merged.Cast<int64_t>() == -57);
+        CHECK(merged.replicas == expectedRanks);
+        CHECK(std::get<StateNode::Scalar>(source->GetNode(source->FindNodeByFQN("counter")).data) == scalar);
+    }
+}
+
+TEST_CASE("owner selection retains distinct uneven tensor shards", "[server][planning][tier1]")
+{
+    auto        topology = SingleRankTopo(0, 4);
+    auto        source   = std::make_shared<StateTree>(checkpoint::ipc::SessionId::Default, topology);
+    Tensor::Dim shape;
+    shape.push_back(11);
+    DTensor uneven(Tensor::DType::Float32, shape);
+    for (uint32_t rank = 0; rank < 4; ++rank)
+    {
+        bool const       first = rank % 2 == 0;
+        Tensor::DimRange ranges;
+        ranges.push_back({.begin = first ? 0U : 7U, .end = first ? 7U : 11U});
+        uneven.AddShard({.rank          = Rank{rank},
+                         .snapshotDtype = Tensor::DType::Float32,
+                         .storageSize   = first ? 28U : 16U,
+                         .sharddim      = ranges,
+                         .device        = DeviceId{"cpu"}});
+    }
+    source->AddChild(StateNode::Handle::Root, "uneven").data = std::move(uneven);
+    Session session(nullptr, source->SessionId(), std::filesystem::path{}, topology);
+    session.HandleGlobalRegistry(source, {});
+    REQUIRE(session.sessionState.planningReady);
+    auto const& actual = *session.sessionState.dedupedGlobalRegistry;
+    auto const& chunks = std::get<DTensor>(actual.GetNode(actual.FindNodeByFQN("uneven")).data).shards;
+    REQUIRE(chunks.size() == 2);
+    for (auto const& chunk : chunks) { CHECK(chunk.rank == (chunk.sharddim[0].begin == 0 ? Rank{0} : Rank{1})); }
+}
+
+TEST_CASE("shared scalar values and growing local blobs survive saves", "[server][scalar][blob][tier2]")
+{
+    auto const output = CkptDir("native_peer_values");
+    std::filesystem::remove_all(output);
+    EnsureInprocServer(0);
+    EnsureInprocServer(1);
+    struct Cleanup
+    {
+        ~Cleanup() { WaitForAllServersToSpinDown(); }
+    } cleanup;
+    std::array<std::array<float, 1>, 2>       values{{{11.0f}, {11.0f}}};
+    std::array<std::string, 2>                blobs{"rank-zero", "peer-value"};
+    std::array<std::shared_ptr<StateTree>, 2> trees;
+    std::array<std::future<void>, 2>          registrations;
+    for (uint32_t rank = 0; rank < trees.size(); ++rank)
+    {
+        RankTopology topology{
+            .rank = Rank{rank}, .worldSize = Rank{2}, .ranksPerPeer = 1, .peersPerNode = 2, .peers = {"localhost:4100", "localhost:4101"}};
+        auto& tree = trees[rank];
+        tree       = std::make_shared<StateTree>(checkpoint::ipc::SessionId{71}, topology);
+        AddTensorShardLeaf(*tree, "weight", Tensor::DType::Float32, {1}, reinterpret_cast<uint64_t>(values[rank].data()));
+        StateNode::Scalar scalar(int64_t{100});
+        scalar.replicas                                        = {Rank{rank}};
+        tree->AddChild(StateNode::Handle::Root, "shared").data = scalar;
+        auto const name                                        = rank == 0 ? "rank0_only" : "peer_only";
+        tree->AddChild(StateNode::Handle::Root, name).data     = StateNode::DynamicSizeBlob{
+            .replicas = {Rank{rank}}, .handle = reinterpret_cast<uint64_t>(blobs[rank].data()), .storageSize = blobs[rank].size()};
+        registrations[rank] = std::async(std::launch::async, [tree] { FinalizeStateRegistry(*tree); });
+    }
+    for (auto& registration : registrations) { REQUIRE_NOTHROW(registration.get()); }
+    std::array<std::shared_ptr<StateTree>, 2> selected{GetSnapshotRegistry(*trees[0]), GetSnapshotRegistry(*trees[1])};
+    auto const                                shared = selected[0]->FindNodeByFQN("shared");
+    REQUIRE(shared != StateNode::Handle::Invalid);
+    CHECK(std::get<StateNode::Scalar>(selected[0]->GetNode(shared).data).Cast<int64_t>() == 100);
+    REQUIRE(selected[1]->FindNodeByFQN("shared") == StateNode::Handle::Invalid);
+    REQUIRE(selected[0]->FindNodeByFQN("weight") == StateNode::Handle::Invalid);
+    REQUIRE(selected[1]->FindNodeByFQN("weight") != StateNode::Handle::Invalid);
+    for (uint32_t iteration = 1; iteration <= 2; ++iteration)
+    {
+        auto& scalar                          = std::get<StateNode::Scalar>(selected[0]->GetNode(shared).data);
+        static_cast<Primitives64Bit&>(scalar) = Primitives64Bit(int64_t{100 + iteration});
+        blobs[0]                              = std::string(iteration == 1 ? 7 : 193, 'a');
+        blobs[1]                              = std::string(iteration == 1 ? 13 : 257, 'b');
+        auto const checkpointDir              = output / fmt::format("iteration{}", iteration);
+        for (uint32_t rank = 0; rank < selected.size(); ++rank)
+        {
+            auto const name  = rank == 0 ? "rank0_only" : "peer_only";
+            auto&      blob  = std::get<StateNode::DynamicSizeBlob>(selected[rank]->GetNode(selected[rank]->FindNodeByFQN(name)).data);
+            blob.handle      = reinterpret_cast<uint64_t>(blobs[rank].data());
+            blob.storageSize = blobs[rank].size();
+            SaveCheckpoint(*selected[rank], checkpoint::ipc::SnapshotId{iteration}, checkpointDir);
+        }
+        REQUIRE_NOTHROW(WaitForCkptFinalize(71, iteration));
+        REQUIRE(std::filesystem::exists(checkpointDir / ".metadata"));
+        CHECK(std::filesystem::exists(checkpointDir / "metadata.json"));
+#ifdef PHOENIX_VENV_PYTHON
+        auto const command = fmt::format(
+            "{} -c \"import io,pickle,struct,torch; from pathlib import Path; p=Path(r'{}'); m=pickle.load(open(p/'.metadata','rb')); "
+            "s={{k.fqn:v for k,v in m.storage_data.items()}}; "
+            "read=lambda k:(p/s[k].relative_path).read_bytes()[s[k].offset:s[k].offset+s[k].length]; "
+            "assert read('rank0_only')==b'a'*{}; assert read('peer_only')==b'b'*{}; "
+            "assert struct.unpack('<q',read('shared'))[0]=={}; "
+            "assert torch.load(io.BytesIO(read('weight')),weights_only=False).item()==11.0\"",
+            PHOENIX_VENV_PYTHON,
+            checkpointDir.string(),
+            blobs[0].size(),
+            blobs[1].size(),
+            100 + iteration);
+        REQUIRE(std::system(command.c_str()) == 0);
+#endif
+    }
+    std::filesystem::remove_all(output);
+}
+
 TEST_CASE("tensor and fixed blob shards require nonempty storage", "[state][planning][tier1]")
 {
     Tensor::Dim shape;
@@ -1200,15 +1445,18 @@ TEST_CASE("payload traversal groups blobs and tensors independently of node orde
     auto const outDir = CkptDir("payload_traversal");
     std::filesystem::remove_all(outDir);
     checkpoint::distcp::WriteRankShard(outDir, Rank{0}, snapshot, storage);
-    checkpoint::distcp::WriteMetadata(outDir, snapshot);
+    checkpoint::distcp::WriteMetadata(outDir, snapshot, {});
     auto const tensorBytes = checkpoint::distcp::ComputeShardArchiveSize(Tensor::DType::UInt8, sharded.fulldim, 2)
                              + checkpoint::distcp::ComputeShardArchiveSize(Tensor::DType::UInt8, full.fulldim, 3);
     auto const written     = ReadWholeFile(outDir / "__0_0.distcp");
-    REQUIRE(written.size() == tensorBytes + 8);
+    REQUIRE(written.size() == tensorBytes + 16);
     auto const writtenBytes = std::string_view(written.data(), written.size());
     CHECK(writtenBytes.substr(tensorBytes, 4) == "TAIL");
     CHECK(writtenBytes.substr(tensorBytes + 4, 2) == "AB");
-    CHECK(writtenBytes.substr(tensorBytes + 6, 2) == "CD");
+    std::array<char, 8> expectedScalar{};
+    expectedScalar[0] = 71;
+    CHECK(std::ranges::equal(writtenBytes.substr(tensorBytes + 6, 8), expectedScalar));
+    CHECK(writtenBytes.substr(tensorBytes + 14, 2) == "CD");
     auto const metadata      = ReadWholeFile(outDir / ".metadata");
     auto const metadataBytes = std::string_view(metadata.data(), metadata.size());
     CHECK(metadataBytes.contains("a_dynamic"));
@@ -1218,15 +1466,17 @@ TEST_CASE("payload traversal groups blobs and tensors independently of node orde
 #ifdef PHOENIX_VENV_PYTHON
     auto const cmd = fmt::format("{} -c \"import pickle; m=pickle.load(open(r'{}','rb')); "
                                  "s={{i.fqn:(v.offset,v.length) for i,v in m.storage_data.items()}}; "
-                                 "assert len(s)==6; assert s['a_dynamic']==({},4); "
-                                 "assert s['b_fixed/shard_0_1']==({},2); assert s['z_empty']==({},0); "
-                                 "assert s['z_fixed/shard_0_1']==({},2)\"",
+                                 "assert len(s)==7; assert s['a_dynamic']==({},4); "
+                                 "assert s['b_fixed/shard_0_1']==({},2); assert s['step']==({},8); "
+                                 "assert m.state_dict_metadata['step'].nvrx_scalar_type=='int64'; "
+                                 "assert s['z_empty']==({},0); assert s['z_fixed/shard_0_1']==({},2)\"",
                                  PHOENIX_VENV_PYTHON,
                                  (outDir / ".metadata").string(),
                                  tensorBytes,
                                  tensorBytes + 4,
                                  tensorBytes + 6,
-                                 tensorBytes + 6);
+                                 tensorBytes + 14,
+                                 tensorBytes + 14);
     REQUIRE(std::system(cmd.c_str()) == 0);    // NOLINT
 #endif
 
@@ -1616,15 +1866,9 @@ TEST_CASE("snapshot descriptors larger than a shared-memory slot save successful
     }
     for (uint32_t index = 0; index < 512; ++index)
     {
-        auto const name                       = fmt::format("scalar_{:04}_{}", index, suffix);
-        auto&      scalar                     = std::get<StateNode::Scalar>(selected->GetNode(selected->FindNodeByFQN(name)).data);
-        static_cast<Primitives64Bit&>(scalar) = Primitives64Bit(index);
-    }
-    for (size_t index = 0; index < values.size(); ++index)
-    {
-        auto const name                       = fmt::format("typed_scalar{}", index);
-        auto&      scalar                     = std::get<StateNode::Scalar>(selected->GetNode(selected->FindNodeByFQN(name)).data);
-        static_cast<Primitives64Bit&>(scalar) = static_cast<Primitives64Bit const&>(values[index]);
+        auto const  name   = fmt::format("scalar_{:04}_{}", index, suffix);
+        auto const& scalar = std::get<StateNode::Scalar>(selected->GetNode(selected->FindNodeByFQN(name)).data);
+        CHECK(scalar.Cast<uint32_t>() == index);
     }
     auto& payload = std::get<StateNode::DynamicSizeBlob>(selected->GetNode(selected->FindNodeByFQN("payload")).data);
     CHECK(payload.handle == reinterpret_cast<uint64_t>(bytes.data()));
@@ -1651,9 +1895,28 @@ TEST_CASE("snapshot descriptors larger than a shared-memory slot save successful
     if (status != std::future_status::ready) { CHECK(server.Stop()); }
     REQUIRE(status == std::future_status::ready);
     CHECK_NOTHROW(durable.get());
-    auto const saved = ReadWholeFile(checkpointDir / "__0_0.distcp");
-    CHECK(std::string(saved.begin(), saved.end()) == fixedBytes + bytes);
+    auto const saved  = ReadWholeFile(checkpointDir / "__0_0.distcp");
+    auto const prefix = fixedBytes + bytes;
+    REQUIRE(saved.size() == prefix.size() + (512 + values.size()) * sizeof(uint64_t));
+    CHECK(std::string_view(saved.data(), prefix.size()) == prefix);
     CHECK(std::filesystem::exists(checkpointDir / ".metadata"));
+#ifdef PHOENIX_VENV_PYTHON
+    auto const command
+        = fmt::format("{} -c \"import pickle,struct; from pathlib import Path; p=Path(r'{}'); m=pickle.load(open(p/'.metadata','rb')); "
+                      "s={{i.fqn:v for i,v in m.storage_data.items()}}; "
+                      "read=lambda k:(p/s[k].relative_path).read_bytes()[s[k].offset:s[k].offset+s[k].length]; "
+                      "assert len(s)==518; "
+                      "assert all(s['scalar_%04d_'%i+'x'*128].length==8 and "
+                      "m.state_dict_metadata['scalar_%04d_'%i+'x'*128].nvrx_scalar_type=='uint64' and "
+                      "struct.unpack('<Q',read('scalar_%04d_'%i+'x'*128))[0]==i for i in range(512)); "
+                      "expected=[('int64','<q',-7),('uint64','<Q',91),('float64','<d',2.5),('bool','<Q',1)]; "
+                      "assert all(s['typed_scalar%d'%i].length==8 and "
+                      "m.state_dict_metadata['typed_scalar%d'%i].nvrx_scalar_type==t and "
+                      "struct.unpack(f,read('typed_scalar%d'%i))[0]==v for i,(t,f,v) in enumerate(expected))\"",
+                      PHOENIX_VENV_PYTHON,
+                      checkpointDir.string());
+    REQUIRE(std::system(command.c_str()) == 0);
+#endif
     tree.svcref.reset();
     CHECK(server.Stop());
     std::filesystem::remove_all(logDir);
@@ -4277,7 +4540,7 @@ TEST_CASE("distcp::WriteMetadata emits .metadata for shards rank 0 never wrote",
     auto outDir = CkptDir("metadata_multi_rank_inference");
     std::filesystem::remove_all(outDir);
 
-    REQUIRE_NOTHROW(checkpoint::distcp::WriteMetadata(outDir, globalTree));
+    REQUIRE_NOTHROW(checkpoint::distcp::WriteMetadata(outDir, globalTree, {}));
     auto const metaPath = outDir / ".metadata";
     REQUIRE(std::filesystem::exists(metaPath));
     REQUIRE(std::filesystem::file_size(metaPath) > 0);
@@ -4315,7 +4578,7 @@ TEST_CASE("distcp Blobs live in their rank's shard file", "[distcp][tier1][metad
 
     checkpoint::distcp::WriteRankShard(outDir, Rank{0}, globalTree, rank0Storage);
     checkpoint::distcp::WriteRankShard(outDir, Rank{1}, globalTree, rank1Storage);
-    REQUIRE_NOTHROW(checkpoint::distcp::WriteMetadata(outDir, globalTree));
+    REQUIRE_NOTHROW(checkpoint::distcp::WriteMetadata(outDir, globalTree, {}));
 
     auto readFile = [](std::filesystem::path const& path) {
         std::ifstream in(path, std::ios::binary);
@@ -4355,7 +4618,7 @@ TEST_CASE("distcp Blobs live in their rank's shard file", "[distcp][tier1][metad
                                .device        = DeviceId{"cpu"}});
     }
     globalTree.AddChild(StateNode::Handle::Root, "inconsistent").data = std::move(inconsistent);
-    REQUIRE_THROWS_AS(checkpoint::distcp::WriteMetadata(outDir, globalTree), std::runtime_error);
+    REQUIRE_THROWS_AS(checkpoint::distcp::WriteMetadata(outDir, globalTree, {}), std::runtime_error);
 }
 
 #ifdef PHOENIX_VENV_PYTHON
@@ -4376,7 +4639,7 @@ TEST_CASE("distcp::WriteMetadata emits an unpickle-able .metadata", "[distcp][ti
     std::filesystem::remove_all(outDir);
 
     checkpoint::distcp::WriteRankShard(outDir, Rank{0}, tree, tensorStorage);
-    checkpoint::distcp::WriteMetadata(outDir, tree);
+    checkpoint::distcp::WriteMetadata(outDir, tree, {});
 
     auto const metaPath = outDir / ".metadata";
     REQUIRE(std::filesystem::exists(metaPath));
@@ -4499,3 +4762,128 @@ int main(int argc, char* argv[])
 }
 
 // NOLINTEND(readability-magic-numbers)
+
+TEST_CASE("distcp reader assembles local ranges across writer files", "[distcp][read][tier1]")
+{
+    auto const output = CkptDir("reader_shards");
+    std::filesystem::remove_all(output);
+    StateTree   saved(checkpoint::ipc::SessionId{30}, SingleRankTopo(0, 2));
+    Tensor::Dim shape;
+    shape.push_back(4);
+    shape.push_back(3);
+    DTensor weight(Tensor::DType::Float32, shape);
+    for (uint32_t rank = 0; rank < 2; ++rank)
+    {
+        Tensor::DimRange ranges;
+        ranges.push_back({.begin = 2 * rank, .end = 2 * rank + 2});
+        ranges.push_back({.begin = 0, .end = 3});
+        weight.AddShard({.rank          = Rank{rank},
+                         .snapshotDtype = Tensor::DType::Float32,
+                         .handle        = 0,
+                         .storageSize   = 24,
+                         .sharddim      = ranges,
+                         .device        = DeviceId("cpu")});
+    }
+    saved.AddChild(StateNode::Handle::Root, "weight").data  = std::move(weight);
+    auto step                                               = StateNode::Scalar(int64_t{17});
+    step.replicas                                           = {Rank{0}};
+    saved.AddChild(StateNode::Handle::Root, "step").data    = step;
+    auto maximum                                            = StateNode::Scalar(std::numeric_limits<uint64_t>::max());
+    maximum.replicas                                        = {Rank{0}};
+    saved.AddChild(StateNode::Handle::Root, "maximum").data = maximum;
+    auto enabled                                            = StateNode::Scalar(true);
+    enabled.replicas                                        = {Rank{0}};
+    saved.AddChild(StateNode::Handle::Root, "enabled").data = enabled;
+    saved.AddChild(StateNode::Handle::Root, "payload").data
+        = StateNode::DynamicSizeBlob{.replicas = {Rank{1}}, .handle = 24, .storageSize = 8};
+    ByteStorage                first(24), second(32);
+    std::array<float, 6> const firstValues{0, 1, 2, 3, 4, 5}, secondValues{6, 7, 8, 9, 10, 11};
+    std::memcpy(first.data, firstValues.data(), 24);
+    std::memcpy(second.data, secondValues.data(), 24);
+    std::memcpy(static_cast<char*>(second.data) + 24, "12345678", 8);
+    checkpoint::distcp::WriteRankShard(output, Rank{0}, saved, first);
+    checkpoint::distcp::WriteRankShard(output, Rank{1}, saved, second);
+    checkpoint::distcp::WriteMetadata(output, saved, {});
+
+    StateTree        local(saved.SessionId(), SingleRankTopo(3, 4));
+    DTensor          request(Tensor::DType::Float64, shape);
+    Tensor::DimRange ranges;
+    ranges.push_back({.begin = 1, .end = 3});
+    ranges.push_back({.begin = 1, .end = 3});
+    request.shards.insert({.rank          = Rank{3},
+                           .snapshotDtype = Tensor::DType::Float64,
+                           .handle        = 0,
+                           .storageSize   = 32,
+                           .sharddim      = ranges,
+                           .device        = DeviceId("cpu")});
+    local.AddChild(StateNode::Handle::Root, "weight").data = std::move(request);
+    auto buffers                                           = checkpoint::distcp::ReadCheckpoint(output, local, false);
+    REQUIRE(buffers.size() == 2);
+    auto const& tensor = std::get<DTensor>(local.GetNode(local.FindNodeByFQN("weight")).data);
+    CHECK(tensor.durableDtype == Tensor::DType::Float32);
+    REQUIRE(tensor.shards.size() == 1);
+    auto const& shard = *tensor.shards.begin();
+    CHECK(shard.rank == Rank{3});
+    CHECK(shard.sharddim == ranges);
+    CHECK(shard.device == DeviceId("cpu"));
+    CHECK(shard.storageSize == 16);
+    std::array<float, 4> values{};
+    std::memcpy(values.data(), reinterpret_cast<void const*>(shard.handle), 16);
+    CHECK(values == (std::array<float, 4>{4, 5, 7, 8}));
+    CHECK(std::get<StateNode::Scalar>(local.GetNode(local.FindNodeByFQN("step")).data).Cast<int64_t>() == 17);
+    CHECK(std::get<StateNode::Scalar>(local.GetNode(local.FindNodeByFQN("maximum")).data).Cast<uint64_t>()
+          == std::numeric_limits<uint64_t>::max());
+    auto const& loadedEnabled = std::get<StateNode::Scalar>(local.GetNode(local.FindNodeByFQN("enabled")).data);
+    CHECK(Primitives64Bit::Type::IsBoolean(loadedEnabled.GetType()));
+    CHECK(loadedEnabled.Cast<bool>());
+    auto const& blob = std::get<StateNode::DynamicSizeBlob>(local.GetNode(local.FindNodeByFQN("payload")).data);
+    CHECK(blob.storageSize == 8);
+    CHECK(std::string_view(reinterpret_cast<char const*>(blob.handle), blob.storageSize) == "12345678");
+    CHECK_FALSE(std::filesystem::exists(output / "__3_0.distcp"));
+    std::filesystem::remove_all(output);
+}
+
+TEST_CASE("distcp reader rejects missing tensors and truncated payloads", "[distcp][read][tier1]")
+{
+    auto const output = CkptDir("reader_errors");
+    std::filesystem::remove_all(output);
+    StateTree saved(checkpoint::ipc::SessionId{31}, SingleRankTopo());
+    AddShardedTensorLeaf(saved, "weight", Tensor::DType::Float32, {2, 2}, Rank{0}, 0);
+    ByteStorage source(16);
+    std::memset(source.data, 0, 16);
+    checkpoint::distcp::WriteRankShard(output, Rank{0}, saved, source);
+    checkpoint::distcp::WriteMetadata(output, saved, {});
+    StateTree missing(saved.SessionId(), SingleRankTopo());
+    AddShardedTensorLeaf(missing, "absent", Tensor::DType::Float32, {2, 2}, Rank{0}, 0);
+    REQUIRE_THROWS_WITH(checkpoint::distcp::ReadCheckpoint(output, missing, false), "distcp: missing checkpoint tensor 'absent'");
+    REQUIRE_NOTHROW(checkpoint::distcp::ReadCheckpoint(output, missing, true));
+    CHECK(missing.GetNode(missing.FindNodeByFQN("absent")).GetType() == StateNode::Type::Invalid);
+    StateTree target(saved.SessionId(), SingleRankTopo());
+    AddShardedTensorLeaf(target, "weight", Tensor::DType::Float32, {2, 2}, Rank{0}, 0);
+    auto const file = output / "__0_0.distcp";
+    std::filesystem::resize_file(file, std::filesystem::file_size(file) - 1);
+    REQUIRE_THROWS_WITH(checkpoint::distcp::ReadCheckpoint(output, target, false), "distcp: truncated checkpoint payload '__0_0.distcp'");
+    std::filesystem::remove_all(output);
+}
+
+TEST_CASE("distcp metadata reader treats pickle globals as inert data", "[distcp][read][tier1]")
+{
+    auto const output = CkptDir("reader_pickle");
+    std::filesystem::remove_all(output);
+    std::filesystem::create_directories(output);
+    auto const  sentinel = output / "unexpected";
+    auto const  command  = "touch " + sentinel.string();
+    std::string pickle("\x80\x02"
+                       "cos\nsystem\n",
+                       13);
+    pickle.push_back('X');
+    auto const count = static_cast<uint32_t>(command.size());
+    for (size_t index = 0; index < 4; ++index) { pickle.push_back(static_cast<char>((count >> (index * 8)) & 0xff)); }
+    pickle += command;
+    pickle += "\x85R.";
+    std::ofstream(output / ".metadata", std::ios::binary).write(pickle.data(), static_cast<std::streamsize>(pickle.size()));
+    StateTree target(checkpoint::ipc::SessionId{32}, SingleRankTopo());
+    REQUIRE_THROWS(checkpoint::distcp::ReadCheckpoint(output, target, false));
+    CHECK_FALSE(std::filesystem::exists(sentinel));
+    std::filesystem::remove_all(output);
+}

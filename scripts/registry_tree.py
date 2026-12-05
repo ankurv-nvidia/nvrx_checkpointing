@@ -37,7 +37,9 @@ page = _page_module()
 
 _INVALID, _DICT, _SCALAR, _BLOB, _TENSOR, _DTENSOR, _FIXED_BLOB = range(7)
 _REGISTRY_MAGIC = 0x32525453
-_REGISTRY_VERSION = 7
+_REGISTRY_VERSION = 9
+_BOOLEAN_SCALAR_VERSION = 8
+_UNSTRIDED_NATIVE_VERSION = 8
 _METADATA_VERSION = 2
 _STRIDED_SHARD_VERSION = 4
 _COMPACT_SHARD_VERSION = 5
@@ -61,7 +63,7 @@ _DTYPES = {
 _MAX_DIMS = 4
 _INVALID_RANK = 0xFFFFFFFF
 _ROOT = 0
-_UNSIGNED, _SIGNED, _FLOAT = 1, 2, 3
+_UNSIGNED, _SIGNED, _FLOAT, _BOOLEAN = 1, 2, 3, 4
 _SCALAR_WIDTHS = {1: 1, 2: 2, 3: 4, 4: 8}
 _TOPOLOGY = struct.Struct("<IIII")
 _U32 = struct.Struct("<I")
@@ -167,6 +169,8 @@ def _replicas(reader: _Reader) -> tuple[int, ...]:
 
 def _scalar_value(reader: _Reader, version: int) -> _ScalarMetadata | tuple[int, int]:
     value = reader.unpack(_SCALAR_VALUE)
+    if version < _BOOLEAN_SCALAR_VERSION:
+        value = (value[0] & 0b11111, value[1])
     return _ScalarMetadata(value, _replicas(reader)) if version >= _METADATA_VERSION else value
 
 
@@ -198,6 +202,8 @@ def _tensor_value(reader: _Reader) -> _TensorValue:
 
 
 def _shard_value(reader: _Reader, version: int) -> _ShardValue:
+    if version == _UNSTRIDED_NATIVE_VERSION:
+        version = 3
     if version >= _STRIDE_COUNT_VERSION:
         rank, count, _, storage_size = reader.unpack(_STRIDE_STATE_SHARD_PREFIX)
         _ndim(count)
@@ -297,7 +303,9 @@ def _ndim(ndim: int) -> int:
 
 def _decode_scalar(bits: int, raw: int) -> tuple[str, int, str]:
     width = _SCALAR_WIDTHS.get(bits & 0b111, 8)
-    category = (bits >> 3) & 0b11
+    category = (bits >> 3) & 0b111
+    if category == _BOOLEAN:
+        return "bool", width, str(bool(raw))
     if category == _FLOAT:
         return f"float{8 * width}", width, repr(_DOUBLE.unpack(raw.to_bytes(8, "little"))[0])
     if category == _SIGNED:

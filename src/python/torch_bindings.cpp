@@ -55,6 +55,7 @@ struct CachedTypes
     nb::object torchTensor;
     nb::object torchDtype;
     nb::object torchGenerator;
+    nb::object torchDTensor;
     nb::object checkpointTensorProperties;
     nb::object localShardedTensor;
     nb::object localShardedTensorFactory;
@@ -428,11 +429,16 @@ static CachedTypes const& CachedTypesGet()
     {
         auto torchModule                  = nb::module_::import_("torch");
         auto mappingModule                = nb::module_::import_("nvrx_checkpointing.megatron.mapping");
+        auto torchDTensor                 = nb::object(nb::none());
         auto megatronShardedTensor        = nb::object(nb::none());
         auto megatronShardedTensorFactory = nb::object(nb::none());
         auto megatronShardedObject        = nb::object(nb::none());
         auto importlibUtil                = nb::module_::import_("importlib.util");
         auto findSpec                     = importlibUtil.attr("find_spec");
+        if (nb::cast<bool>(nb::module_::import_("torch.distributed").attr("is_available")()))
+        {
+            torchDTensor = nb::module_::import_("torch.distributed.tensor").attr("DTensor");
+        }
         if (!findSpec("megatron").is_none() && !findSpec("megatron.core").is_none()
             && !findSpec("megatron.core.dist_checkpointing").is_none() && !findSpec("megatron.core.dist_checkpointing.mapping").is_none())
         {
@@ -445,6 +451,7 @@ static CachedTypes const& CachedTypesGet()
             .torchTensor                  = torchModule.attr("Tensor"),
             .torchDtype                   = torchModule.attr("dtype"),
             .torchGenerator               = torchModule.attr("Generator"),
+            .torchDTensor                 = std::move(torchDTensor),
             .checkpointTensorProperties   = nb::module_::import_("torch.distributed.checkpoint.metadata").attr("TensorProperties"),
             .localShardedTensor           = mappingModule.attr("ShardedTensor"),
             .localShardedTensorFactory    = mappingModule.attr("ShardedTensorFactory"),
@@ -463,6 +470,11 @@ static bool IsTorchDtype(nb::handle obj)
 { return nb::isinstance(obj, CachedTypesGet().torchDtype); }
 static bool IsTorchGenerator(nb::handle obj)
 { return nb::isinstance(obj, CachedTypesGet().torchGenerator); }
+static bool IsTorchDTensor(nb::handle obj)
+{
+    auto const& type = CachedTypesGet().torchDTensor;
+    return !type.is_none() && nb::isinstance(obj, type);
+}
 static bool IsMegatronShardedTensor(nb::handle obj)
 {
     auto const& types = CachedTypesGet();
@@ -577,6 +589,41 @@ static TensorState TensorStorageState(RankTopology const& topo, std::string_view
     return state;
 }
 
+static bool TorchTensorGeometry(DTensor& metadata, TensorShard& shard, nb::handle value)
+{
+    bool const distributed = IsTorchDTensor(value);
+    if (distributed && value.attr("device_mesh").attr("get_coordinate")().is_none()) { return false; }
+    auto const shape = nb::cast<nb::tuple>(value.attr("shape"));
+    if (shape.size() > Tensor::MaxDims) { throw std::runtime_error("Tensor has too many dimensions"); }
+    nb::tuple offsets;
+    nb::tuple sizes;
+    if (distributed)
+    {
+        for (auto const& placement : nb::cast<nb::tuple>(value.attr("placements")))
+        {
+            if (nb::cast<bool>(placement.attr("is_partial")())) { throw std::runtime_error("DTensor has a partial placement"); }
+        }
+        auto const chunks = nb::cast<nb::list>(value.attr("__create_chunk_list__")());
+        if (chunks.size() != 1) { throw std::runtime_error("DTensor requires one local chunk"); }
+        offsets = nb::cast<nb::tuple>(chunks[0].attr("offsets"));
+        sizes   = nb::cast<nb::tuple>(chunks[0].attr("sizes"));
+        if (offsets.size() != shape.size() || sizes.size() != shape.size())
+        {
+            throw std::runtime_error("DTensor chunk dimensions do not match its global shape");
+        }
+    }
+    for (size_t axis = 0; axis < shape.size(); ++axis)
+    {
+        auto const extent = nb::cast<uint64_t>(shape[axis]);
+        auto const begin  = distributed ? nb::cast<uint64_t>(offsets[axis]) : 0;
+        auto const count  = distributed ? nb::cast<uint64_t>(sizes[axis]) : extent;
+        if (begin > extent || count > extent - begin) { throw std::runtime_error("Tensor chunk exceeds its global shape"); }
+        metadata.fulldim.push_back(extent);
+        shard.sharddim.push_back({.begin = begin, .end = begin + count});
+    }
+    return true;
+}
+
 static TensorState TorchTensorState(RankTopology const& topo, std::string_view name, nb::handle value)
 {
     auto       state = TensorStorageState(topo, name, value);
@@ -603,6 +650,32 @@ static TensorState TorchTensorState(RankTopology const& topo, std::string_view n
     {
         throw std::runtime_error(fmt::format(
             "Tensor {} size mismatch: dimensions imply {} bytes, tensor storage implies {}", name, logicalBytes, state.shard.storageSize));
+    }
+    state.shard.AssertShardIsValid(state.meta.fulldim);
+    state.meta.AddShard(state.shard);
+    return state;
+}
+
+static TensorState TorchDTensorState(RankTopology const& topo, std::string_view name, nb::handle value)
+{
+    DTensor     geometry;
+    TensorShard shard;
+    if (!TorchTensorGeometry(geometry, shard, value)
+        || std::ranges::any_of(shard.sharddim, [](auto const range) { return range.begin == range.end; }))
+    {
+        return {};
+    }
+    nb::object const local = IsTorchDTensor(value) ? nb::object(value.attr("_local_tensor")) : nb::borrow<nb::object>(value);
+    auto             state = TorchTensorState(topo, name, local);
+    state.meta.fulldim     = std::move(geometry.fulldim);
+    state.meta.shards.clear();
+    state.shard.sharddim  = std::move(shard.sharddim);
+    uint64_t logicalBytes = Tensor::GetDTypeSize(state.meta.durableDtype);
+    for (auto const range : state.shard.sharddim) { logicalBytes *= range.end - range.begin; }
+    if (!state.header && state.shard.storageSize != logicalBytes)
+    {
+        throw std::runtime_error(fmt::format(
+            "Tensor {} size mismatch: dimensions imply {} bytes, storage implies {}", name, logicalBytes, state.shard.storageSize));
     }
     state.shard.AssertShardIsValid(state.meta.fulldim);
     state.meta.AddShard(state.shard);
@@ -964,8 +1037,20 @@ bool TryRegisterTorchStateDictList(PyStateDictAccessor& scan, StateNode::Handle 
     return true;
 }
 
+bool IsTorchShardedState(nb::handle value)
+{ return IsMegatronShardedTensor(value) || IsMegatronShardedTensorFactory(value) || IsMegatronShardedObject(value); }
+
 bool TryRegisterTorchStateDict(PyStateDictAccessor& scan, StateNode::Handle node, nb::str const& key, nb::handle val)
 {
+    if (IsTorchDTensor(val) || (IsTorchTensor(val) && nb::cast<nb::tuple>(val.attr("shape")).empty()))
+    {
+        auto tensorState = TorchDTensorState(scan.GetRankTopo(), StrView(key), val);
+        if (!tensorState.meta.shards.empty())
+        {
+            RegisterTensorState(scan, node, StrView(key), tensorState.meta, tensorState.owner, std::move(tensorState.header));
+        }
+        return true;
+    }
     if (IsTorchTensor(val))
     {
         auto tensorState = TorchTensorState(scan.GetRankTopo(), StrView(key), val);
@@ -1002,4 +1087,34 @@ bool TryRegisterTorchStateDict(PyStateDictAccessor& scan, StateNode::Handle node
         return true;
     }
     return false;
+}
+
+nb::object TorchDtypeObject(Tensor::DType dtype)
+{
+    for (auto const& entry : KDtypeIds)
+    {
+        if (entry.id == static_cast<int64_t>(dtype)) { return nb::module_::import_("torch").attr(entry.name.substr(6).data()); }
+    }
+    throw std::invalid_argument("Unsupported loaded tensor dtype");
+}
+
+bool TryRegisterTorchLoadStateDict(PyStateDictAccessor& scan, nb::str const& key, nb::handle value)
+{
+    if (!IsTorchTensor(value)) { return false; }
+    nb::object const local = IsTorchDTensor(value) ? nb::object(value.attr("_local_tensor")) : nb::borrow<nb::object>(value);
+    nb::object const dtype = local.attr("dtype");
+    DTensor          metadata;
+    metadata.durableDtype = static_cast<DType>(DtypeNameToId(StrView(nb::str(nb::handle(dtype)))));
+    TensorShard shard{
+        .rank = scan.GetRankTopo().rank, .snapshotDtype = metadata.durableDtype, .handle = 0, .storageSize = 0, .device = DeviceId{"cpu"}};
+    if (!TorchTensorGeometry(metadata, shard, value)) { return true; }
+    shard.storageSize = Tensor::GetDTypeSize(metadata.durableDtype);
+    for (auto const range : shard.sharddim) { shard.storageSize *= range.end - range.begin; }
+    if (shard.storageSize == 0) { metadata.shards.insert(shard); }
+    else
+    {
+        metadata.AddShard(shard);
+    }
+    scan.RegisterStateByFQN(StrView(key), std::move(metadata));
+    return true;
 }

@@ -30,6 +30,7 @@ from megatron.training.checkpointing import (
     get_checkpoint_tracker_filename,
     get_rng_state,
     maybe_save_dataloader_state,
+    preprocess_fsdp_dtensor_state_dict,
 )
 from megatron.training.global_vars import get_args
 from megatron.training.utils import print_rank_0
@@ -131,6 +132,7 @@ def save_state_dict_checkpoint(  # noqa: PLR0913, PLR0917
     async_save: bool = False,
     content_metadata: dict | None = None,
     verify_integrity: bool = False,
+    ckpt_format: str = "torch_dist",
 ) -> _PendingSave | None:
     """Save complete state with fixed shard keys and tensor layouts."""
     global _executor, _pending  # noqa: PLW0603
@@ -141,14 +143,17 @@ def save_state_dict_checkpoint(  # noqa: PLR0913, PLR0917
     save_state_dict_checkpoint.writer = writer  # pyright: ignore[reportFunctionMemberAccess]
     root = writer.root
     with preserve_quantized_tensors():
-        sharded_part, common = save_preprocess(state_dict, validate_access_integrity=False)
-        captured = dict(sharded_part)
-        if root.globalRank == 0:
-            with _checkpoint_span("nvrx.checkpoint.register_state_dict.serialize_common_state", snapshot_id):
-                buffer = io.BytesIO()
-                torch.save([common], buffer)
-                captured[_DCP_COMMON_STATE_KEY] = buffer.getvalue()
-    root.register_state_dict(captured)
+        if ckpt_format == "fsdp_dtensor":
+            captured = state_dict
+        else:
+            sharded_part, common = save_preprocess(state_dict, validate_access_integrity=False)
+            captured = dict(sharded_part)
+            if root.globalRank == 0:
+                with _checkpoint_span("nvrx.checkpoint.register_state_dict.serialize_common_state", snapshot_id):
+                    buffer = io.BytesIO()
+                    torch.save([common], buffer)
+                    captured[_DCP_COMMON_STATE_KEY] = memoryview(buffer.getvalue())
+        root.register_state_dict(captured)
     if writer.snapshot_id is None:
         root.finalize_registry()
         root.wait_for_async_completion()
@@ -222,7 +227,7 @@ def _timestamp() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
-def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR0915
+def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR0912, PLR0915
     """Build and save Megatron's current training state through native checkpointing."""
     with _checkpoint_span("nvrx.checkpoint.save", save_args.iteration) as span:
         try:
@@ -230,6 +235,7 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                 iteration = save_args.iteration
                 args = get_args()
                 rank = args.rank
+                ckpt_format = "fsdp_dtensor" if getattr(args, "ckpt_format", None) == "fsdp_dtensor" else "torch_dist"
                 with _checkpoint_span("nvrx.checkpoint.prepare", iteration):
                     with _checkpoint_span("nvrx.checkpoint.wait_previous", iteration):
                         wait_started_at = None
@@ -253,7 +259,7 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                                 f"Storing distributed optimizer sharded state of type {metadata['distrib_optim_sharding_type']}",
                             )
                         rng_state = get_rng_state(
-                            "torch_dist",
+                            ckpt_format,
                             save_args.tp_group or mpu.get_tensor_model_parallel_group(),
                             save_args.pp_group or mpu.get_pipeline_model_parallel_group(),
                             dp_cp_group=save_args.dp_cp_group,
@@ -262,12 +268,13 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                         )
                         rerun_state = get_rerun_state_machine().state_dict(
                             data_iterator=save_args.train_data_iterator,
-                            ckpt_format="torch_dist",
+                            ckpt_format=ckpt_format,
                         )
+                        model = unwrap_model(save_args.model)
                         with preserve_quantized_tensors():
                             state_dict = generate_state_dict(
                                 args,
-                                unwrap_model(save_args.model),
+                                model,
                                 save_args.optimizer,
                                 save_args.opt_param_scheduler,
                                 rng_state,
@@ -277,12 +284,13 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                                 rerun_state=rerun_state,
                             )
                         state_dict["num_floating_point_operations_so_far"] = save_args.num_floating_point_operations_so_far
-                        if rank == 0:
+                        if ckpt_format == "fsdp_dtensor":
+                            state_dict = preprocess_fsdp_dtensor_state_dict(args, state_dict, model[0])
+                        elif rank == 0:
                             state_dict[_CONTENT_METADATA_KEY] = {key: value for key, value in metadata.items() if key != "dp_cp_group"}
 
-                        # Native checkpoints always use the torch_dist format.
                         print_rank_0(
-                            f"[{_timestamp()}] saving checkpoint at iteration {iteration:7d} to {args.save} in torch_dist format",
+                            f"[{_timestamp()}] saving checkpoint at iteration {iteration:7d} to {args.save} in {ckpt_format} format",
                         )
                         checkpoint_dir = Path(get_checkpoint_name(args.save, iteration, return_base_dir=True))
 
@@ -344,10 +352,12 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                             )
 
                     with _checkpoint_span("nvrx.checkpoint.save_state_dict", iteration):
-                        needs_rng = _RNG_STATE_KEY not in state_dict and not getattr(args, "no_save_rng", False)
-                        if needs_rng or _RERUN_STATE_KEY not in state_dict:
+                        needs_rng = (
+                            ckpt_format == "torch_dist" and _RNG_STATE_KEY not in state_dict and not getattr(args, "no_save_rng", False)
+                        )
+                        if needs_rng or (ckpt_format == "torch_dist" and _RERUN_STATE_KEY not in state_dict):
                             state_dict = dict(state_dict)
-                        if _RERUN_STATE_KEY not in state_dict:
+                        if ckpt_format == "torch_dist" and _RERUN_STATE_KEY not in state_dict:
                             state_dict[_RERUN_STATE_KEY] = get_rerun_state_machine().state_dict(
                                 data_iterator=None,
                                 ckpt_format="torch_dist",
@@ -364,6 +374,7 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                             checkpoint_dir,
                             iteration,
                             async_save=getattr(args, "async_save", False),
+                            ckpt_format=ckpt_format,
                         )
                     if request is None:
                         finalize_fn()
