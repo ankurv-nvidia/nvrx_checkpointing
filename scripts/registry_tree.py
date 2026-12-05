@@ -302,6 +302,8 @@ def _ndim(ndim: int) -> int:
 
 
 def _decode_scalar(bits: int, raw: int) -> tuple[str, int, str]:
+    if bits == 0 and raw == 0:
+        return "none", 0, "None"
     width = _SCALAR_WIDTHS.get(bits & 0b111, 8)
     category = (bits >> 3) & 0b111
     if category == _BOOLEAN:

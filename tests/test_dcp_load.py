@@ -328,7 +328,7 @@ def test_registered_tensor_properties_match_dcp_sources(
             "dense.weight": torch.zeros(shape[0], shape[1] * 2),
             "experts.weight": torch.zeros(expert_shape),
             "experts.irregular": torch.zeros(expert_shape),
-            "scalar": torch.zeros(1),
+            "scalar": torch.zeros(()),
             "singleton": torch.zeros(1, 3),
         }
         dcp.load(loaded, checkpoint_id=checkpoint_dir)
@@ -337,11 +337,14 @@ def test_registered_tensor_properties_match_dcp_sources(
         torch.testing.assert_close(
             loaded["experts.irregular"], torch.stack([shard.data for shard in irregular_experts]).reshape(expert_shape),
         )
-        torch.testing.assert_close(loaded["scalar"], scalar.reshape(1))
+        torch.testing.assert_close(loaded["scalar"], scalar)
         torch.testing.assert_close(loaded["singleton"], singleton)
 
 
-def test_common_state_is_embedded_and_fresh_for_each_checkpoint(tmp_path) -> None:
+def test_common_state_is_embedded_and_fresh_for_each_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nvrx_checkpointing.megatron.load import _wrap_load
+
+    monkeypatch.setattr(dcp, "load", _wrap_load(dcp.load))
     key = "common_state/shard_0_1"
     checkpoints = []
     for iteration in (1, 2):

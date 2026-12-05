@@ -152,7 +152,7 @@ def save_state_dict_checkpoint(  # noqa: PLR0913, PLR0917
                 with _checkpoint_span("nvrx.checkpoint.register_state_dict.serialize_common_state", snapshot_id):
                     buffer = io.BytesIO()
                     torch.save([common], buffer)
-                    captured[_DCP_COMMON_STATE_KEY] = memoryview(buffer.getvalue())
+                    captured[_DCP_COMMON_STATE_KEY] = buffer.getvalue()
         root.register_state_dict(captured)
     if writer.snapshot_id is None:
         root.finalize_registry()

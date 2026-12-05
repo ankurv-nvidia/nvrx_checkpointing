@@ -1140,13 +1140,14 @@ static std::string SerializedStateRegistry(StateTree const& tree)
 TEST_CASE("registry serialization retains scalar values types and replicas", "[state][planning][tier1]")
 {
     StateTree                        tree(checkpoint::ipc::SessionId{17}, SingleRankTopo(0, 2));
-    std::array<StateNode::Scalar, 7> values{StateNode::Scalar(std::numeric_limits<int64_t>::min()),
+    std::array<StateNode::Scalar, 8> values{StateNode::Scalar(std::numeric_limits<int64_t>::min()),
                                             StateNode::Scalar(std::numeric_limits<uint64_t>::max()),
                                             StateNode::Scalar(0.25),
                                             StateNode::Scalar(true),
                                             StateNode::Scalar(uint8_t{1}),
                                             StateNode::Scalar(-0.0),
-                                            StateNode::Scalar(false)};
+                                            StateNode::Scalar(false),
+                                            StateNode::Scalar(nullptr)};
     for (size_t index = 0; index < values.size(); ++index)
     {
         values[index].replicas                                                      = {Rank{0}, Rank{1}};
@@ -1189,6 +1190,7 @@ TEST_CASE("checkpoint scalars occupy eight typed bytes beside opaque blobs", "[d
     add("d_float", StateNode::Scalar(-0.0));
     add("e_bool", StateNode::Scalar(true));
     add("f_byte", StateNode::Scalar(uint8_t{255}));
+    add("g_none", StateNode::Scalar(nullptr));
     ByteStorage storage(8);
     std::memcpy(storage.data, "abcdefgh", 8);
     tree.AddChild(StateNode::Handle::Root, "c_payload").data
@@ -1197,8 +1199,8 @@ TEST_CASE("checkpoint scalars occupy eight typed bytes beside opaque blobs", "[d
     checkpoint::distcp::WriteRankShard(output, Rank{0}, tree, storage);
     checkpoint::distcp::WriteMetadata(output, tree, {});
     auto const bytes = ReadWholeFile(output / "__0_0.distcp");
-    REQUIRE(bytes.size() == 48);
-    std::array<char, 48> expected{};
+    REQUIRE(bytes.size() == 56);
+    std::array<char, 56> expected{};
     std::fill_n(expected.begin(), 8, static_cast<char>(0xff));
     expected[15] = static_cast<char>(0x80);
     std::memcpy(expected.data() + 16, "abcdefgh", 8);
@@ -1206,11 +1208,12 @@ TEST_CASE("checkpoint scalars occupy eight typed bytes beside opaque blobs", "[d
     expected[32] = 1;
     expected[40] = static_cast<char>(0xff);
     CHECK(std::equal(bytes.begin(), bytes.end(), expected.begin()));
-    CHECK(std::filesystem::exists(output / "metadata.json"));
+    CHECK_FALSE(std::filesystem::exists(output / "metadata.json"));
 #ifdef PHOENIX_VENV_PYTHON
     auto const command
         = fmt::format("{} -c \"import pickle; from pathlib import Path; p=Path(r'{}'); m=pickle.load(open(p/'.metadata','rb')); "
-                      "expected={{'a_unsigned':'uint64','b_signed':'int64','d_float':'float64','e_bool':'bool','f_byte':'uint64'}}; "
+                      "expected={{'a_unsigned':'uint64','b_signed':'int64','d_float':'float64','e_bool':'bool','f_byte':'uint64',"
+                      "'g_none':'none'}}; "
                       "assert all(m.state_dict_metadata[k].nvrx_scalar_type==v for k,v in expected.items()); "
                       "assert not hasattr(m.state_dict_metadata['c_payload'],'nvrx_scalar_type'); "
                       "assert all(v.length==8 for v in m.storage_data.values())\"",
@@ -1220,9 +1223,11 @@ TEST_CASE("checkpoint scalars occupy eight typed bytes beside opaque blobs", "[d
 #endif
     StateTree structured(tree.SessionId(), tree.Topo());
     tree.CloneInto(structured);
-    structured.AddChild(StateNode::Handle::Root, "__nvrx_native_state_rank_0__").data
+    structured.AddChild(StateNode::Handle::Root, "common_state/shard_0_1").data
         = StateNode::DynamicSizeBlob{.replicas = {Rank{0}}, .handle = 0, .storageSize = 0};
     checkpoint::distcp::WriteMetadata(output, structured, {});
+    CHECK(std::filesystem::exists(output / "metadata.json"));
+    checkpoint::distcp::WriteMetadata(output, tree, {});
     CHECK_FALSE(std::filesystem::exists(output / "metadata.json"));
     std::filesystem::remove_all(output);
 }
@@ -1360,7 +1365,7 @@ TEST_CASE("shared scalar values and growing local blobs survive saves", "[server
         }
         REQUIRE_NOTHROW(WaitForCkptFinalize(71, iteration));
         REQUIRE(std::filesystem::exists(checkpointDir / ".metadata"));
-        CHECK(std::filesystem::exists(checkpointDir / "metadata.json"));
+        CHECK_FALSE(std::filesystem::exists(checkpointDir / "metadata.json"));
 #ifdef PHOENIX_VENV_PYTHON
         auto const command = fmt::format(
             "{} -c \"import io,pickle,struct,torch; from pathlib import Path; p=Path(r'{}'); m=pickle.load(open(p/'.metadata','rb')); "
@@ -4794,6 +4799,9 @@ TEST_CASE("distcp reader assembles local ranges across writer files", "[distcp][
     auto enabled                                            = StateNode::Scalar(true);
     enabled.replicas                                        = {Rank{0}};
     saved.AddChild(StateNode::Handle::Root, "enabled").data = enabled;
+    auto absent                                             = StateNode::Scalar(nullptr);
+    absent.replicas                                         = {Rank{0}};
+    saved.AddChild(StateNode::Handle::Root, "nothing").data = absent;
     saved.AddChild(StateNode::Handle::Root, "payload").data
         = StateNode::DynamicSizeBlob{.replicas = {Rank{1}}, .handle = 24, .storageSize = 8};
     ByteStorage                first(24), second(32);
@@ -4816,8 +4824,13 @@ TEST_CASE("distcp reader assembles local ranges across writer files", "[distcp][
                            .storageSize   = 32,
                            .sharddim      = ranges,
                            .device        = DeviceId("cpu")});
-    local.AddChild(StateNode::Handle::Root, "weight").data = std::move(request);
-    auto buffers                                           = checkpoint::distcp::ReadCheckpoint(output, local, false);
+    local.AddChild(StateNode::Handle::Root, "weight").data  = std::move(request);
+    local.AddChild(StateNode::Handle::Root, "step").data    = StateNode::Scalar(int64_t{0});
+    local.AddChild(StateNode::Handle::Root, "maximum").data = StateNode::Scalar(int64_t{0});
+    local.AddChild(StateNode::Handle::Root, "enabled").data = StateNode::Scalar(false);
+    local.AddChild(StateNode::Handle::Root, "nothing").data = StateNode::DynamicSizeBlob{};
+    local.AddChild(StateNode::Handle::Root, "payload").data = StateNode::DynamicSizeBlob{};
+    auto buffers                                            = checkpoint::distcp::ReadCheckpoint(output, local, false);
     REQUIRE(buffers.size() == 2);
     auto const& tensor = std::get<DTensor>(local.GetNode(local.FindNodeByFQN("weight")).data);
     CHECK(tensor.durableDtype == Tensor::DType::Float32);
@@ -4836,6 +4849,7 @@ TEST_CASE("distcp reader assembles local ranges across writer files", "[distcp][
     auto const& loadedEnabled = std::get<StateNode::Scalar>(local.GetNode(local.FindNodeByFQN("enabled")).data);
     CHECK(Primitives64Bit::Type::IsBoolean(loadedEnabled.GetType()));
     CHECK(loadedEnabled.Cast<bool>());
+    CHECK(std::get<StateNode::Scalar>(local.GetNode(local.FindNodeByFQN("nothing")).data).GetType() == Primitives64Bit::Type::Unknown());
     auto const& blob = std::get<StateNode::DynamicSizeBlob>(local.GetNode(local.FindNodeByFQN("payload")).data);
     CHECK(blob.storageSize == 8);
     CHECK(std::string_view(reinterpret_cast<char const*>(blob.handle), blob.storageSize) == "12345678");

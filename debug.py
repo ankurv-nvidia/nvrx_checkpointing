@@ -34,7 +34,7 @@ from torch.distributed.checkpoint.metadata import MetadataIndex
 
 from .megatron import mapping
 
-_SCALAR_FORMATS = {"int64": "<q", "uint64": "<Q", "float64": "<d", "bool": "<Q"}
+_SCALAR_FORMATS = {"int64": "<q", "uint64": "<Q", "float64": "<d", "bool": "<Q", "none": "<Q"}
 _SCALAR_BYTES = 8
 
 
@@ -46,7 +46,7 @@ def scalar_storage_type(metadata: object) -> str | None:
     return kind
 
 
-def decode_scalar(metadata: object, data: bytes) -> bool | int | float:
+def decode_scalar(metadata: object, data: bytes) -> bool | int | float | None:
     """Marked scalar payloads decode to Python primitive values."""
     kind = scalar_storage_type(metadata)
     if kind is None:
@@ -58,6 +58,10 @@ def decode_scalar(metadata: object, data: bytes) -> bool | int | float:
         if value not in (0, 1):
             raise ValueError("Invalid checkpoint boolean value")
         return bool(value)
+    if kind == "none":
+        if value != 0:
+            raise ValueError("Invalid checkpoint None value")
+        return None
     return value
 
 
@@ -264,53 +268,6 @@ def _is_plain_dcp(checkpoint_dir: Path, state_dict_metadata: dict) -> bool:
     return not (checkpoint_dir / "common.pt").is_file() and _DCP_COMMON_STATE_KEY not in state_dict_metadata
 
 
-def _native_common_state(reader: FileSystemReader) -> dict:
-    from torch.distributed.checkpoint._nested_dict import flatten_state_dict  # noqa: PLC0415
-
-    from . import checkpoint  # noqa: PLC0415
-
-    metadata = reader.read_metadata()
-    values = checkpoint.read_common_state(Path(reader.path))
-    common = _merge_scalar_state(_bundled_common_state(reader, metadata), reader, metadata)
-    for key, storage in metadata.state_dict_metadata.items():
-        if key == _DCP_COMMON_STATE_KEY or key.startswith(f"{_DCP_COMMON_STATE_KEY}.rank_") or scalar_storage_type(storage) is not None:
-            values.pop(key, None)
-    if duplicates := common.keys() & values.keys():
-        raise ValueError(f"Duplicate checkpoint objects: {sorted(duplicates)}")
-    common.update(values)
-    return flatten_state_dict(common)[0]
-
-
-def _scalar_locations(common: dict, scalars: dict) -> dict:
-    locations = {}
-    active = set()
-
-    def visit(value: object, path: str) -> None:
-        if path in scalars:
-            locations[path] = value
-            return
-        if not any(key.startswith(f"{path}.") for key in scalars) or id(value) in active:
-            return
-        active.add(id(value))
-        try:
-            if isinstance(value, dict):
-                children = value.items()
-            elif isinstance(value, (list, tuple)):
-                children = enumerate(value)
-            elif hasattr(value, "__dict__"):
-                children = vars(value).items()
-            else:
-                return
-            for key, child in children:
-                visit(child, f"{path}.{key}")
-        finally:
-            active.remove(id(value))
-
-    for key, value in common.items():
-        visit(value, str(key))
-    return locations
-
-
 def _read_checkpoint_entry(reader: FileSystemReader, metadata: object, key: str) -> bytes:
     location = metadata.storage_data[MetadataIndex(key)]
     with (Path(reader.path) / location.relative_path).open("rb") as stream:
@@ -321,45 +278,8 @@ def _read_checkpoint_entry(reader: FileSystemReader, metadata: object, key: str)
     return raw
 
 
-def _bundled_common_state(reader: FileSystemReader, metadata: object) -> dict:
-    common = {}
-    for key in metadata.state_dict_metadata:
-        if key != _DCP_COMMON_STATE_KEY and not key.startswith(f"{_DCP_COMMON_STATE_KEY}.rank_"):
-            continue
-        values = _load_bytes_storage_value(_read_checkpoint_entry(reader, metadata, key))
-        if not isinstance(values, dict):
-            raise TypeError("Expected a bundled non-tensor state dictionary")
-        if duplicates := common.keys() & values.keys():
-            raise ValueError(f"Duplicate bundled checkpoint objects: {sorted(duplicates)}")
-        common.update({name: _load_bytes_storage_value(value) if isinstance(value, bytes) else value for name, value in values.items()})
-    return common
-
-
-def _merge_scalar_state(common: dict, reader: FileSystemReader, metadata: object) -> dict:
-    scalars = {}
-    for key, storage in metadata.state_dict_metadata.items():
-        if scalar_storage_type(storage) is None:
-            continue
-        scalars[key] = decode_scalar(storage, _read_checkpoint_entry(reader, metadata, key))
-    locations = _scalar_locations(common, scalars)
-    for key, value in scalars.items():
-        if key in locations:
-            expected, actual = {}, {}
-            flatten_to_entries(key, locations[key], expected)
-            restored = type(locations[key])(value) if isinstance(locations[key], (enum.Enum, np.generic)) else value
-            flatten_to_entries(key, restored, actual)
-            if actual != expected:
-                raise ValueError(f"Conflicting archived and independent scalar value: {key}")
-        else:
-            common[key] = value
-    return common
-
-
 def load_common_state_dict(checkpoint_dir: Path | str) -> dict:
-    """Load non-sharded state from legacy or current Megatron checkpoints.
-
-    The common state of a plain DCP checkpoint is every object it holds.
-    """
+    """Read common archives and flat native scalar or raw-byte leaves."""
     checkpoint_dir = Path(checkpoint_dir)
     commonpt = checkpoint_dir / "common.pt"
     if commonpt.is_file():
@@ -367,37 +287,23 @@ def load_common_state_dict(checkpoint_dir: Path | str) -> dict:
 
     reader = FileSystemReader(str(checkpoint_dir))
     metadata = reader.read_metadata()
-    if any(re.fullmatch(r"__nvrx_native_state_rank_\d+__", key) for key in metadata.state_dict_metadata):
-        return _native_common_state(reader)
-    state_dict_metadata = metadata.state_dict_metadata
-    if _is_plain_dcp(checkpoint_dir, state_dict_metadata):
-        objects = {
-            fqn: io.BytesIO()
-            for fqn, meta in state_dict_metadata.items()
-            if isinstance(meta, BytesStorageMetadata) and scalar_storage_type(meta) is None
-        }
-        torch.distributed.checkpoint.load(objects, storage_reader=reader, no_dist=True)
-        return _merge_scalar_state(objects, reader, metadata)
-
-    if not (checkpoint_dir / "metadata.json").is_file():
-        return _merge_scalar_state(_bundled_common_state(reader, metadata), reader, metadata)
-
-    state_dict = {_DCP_COMMON_STATE_KEY: io.BytesIO()}
-    torch.distributed.checkpoint.load(
-        state_dict,
-        storage_reader=FileSystemReader(str(checkpoint_dir)),
-        no_dist=True,
-    )
-    loaded = state_dict[_DCP_COMMON_STATE_KEY]
-    if isinstance(loaded, io.BytesIO):
-        loaded.seek(0)
-        loaded = torch.load(loaded, map_location="cpu", weights_only=False)
-    if not isinstance(loaded, list) or len(loaded) != 1:
-        raise TypeError(f"Expected one embedded common-state object, got {type(loaded).__name__}")
-    common_state = loaded[0]
-    if not isinstance(common_state, dict):
-        raise TypeError(f"Expected common state dict, got {type(common_state).__name__}")
-    return _merge_scalar_state(common_state, reader, metadata)
+    plain_dcp = _is_plain_dcp(checkpoint_dir, metadata.state_dict_metadata)
+    common = {}
+    for key, storage in metadata.state_dict_metadata.items():
+        if not isinstance(storage, BytesStorageMetadata):
+            continue
+        if scalar_storage_type(storage) is not None:
+            common[key] = decode_scalar(storage, _read_checkpoint_entry(reader, metadata, key))
+        elif key == _DCP_COMMON_STATE_KEY or key.startswith(f"{_DCP_COMMON_STATE_KEY}.rank_"):
+            values = _load_bytes_storage_value(_read_checkpoint_entry(reader, metadata, key))
+            if not isinstance(values, dict):
+                raise TypeError("Expected a bundled non-tensor state dictionary")
+            if duplicates := common.keys() & values.keys():
+                raise ValueError(f"Duplicate bundled checkpoint objects: {sorted(duplicates)}")
+            common.update(values)
+        elif plain_dcp:
+            common[key] = _read_checkpoint_entry(reader, metadata, key)
+    return common
 
 
 def _load_bytes_storage_value(raw: bytes) -> object:
@@ -543,13 +449,13 @@ def distcp_trace(  # noqa: C901, PLR0912, PLR0915
     plain_dcp = _is_plain_dcp(checkpoint_dir, metadata.state_dict_metadata)
     for fqn, meta in bytemeta.items():
         scalar = scalar_storage_type(meta) is not None
-        # Embedded common state, like every object of a plain DCP checkpoint, is compared through common_pt_dump.info.
-        if not scalar and (plain_dcp or fqn == _DCP_COMMON_STATE_KEY or fqn.startswith(f"{_DCP_COMMON_STATE_KEY}.rank_")):
+        if not scalar and (fqn == _DCP_COMMON_STATE_KEY or fqn.startswith(f"{_DCP_COMMON_STATE_KEY}.rank_")):
             continue
         si = chunk_storage.get((fqn, ()))
         if si is None:
             continue
-        reads_by_file.setdefault(si.relative_path, []).append(("scalar" if scalar else "bytes", si.offset, si.length, fqn, 0, None))
+        kind = "scalar" if scalar else "raw" if plain_dcp else "bytes"
+        reads_by_file.setdefault(si.relative_path, []).append((kind, si.offset, si.length, fqn, 0, None))
 
     # Each .distcp file is independent — its chunks read, ZIP-extract, and md5 with no
     # cross-file state — so process the files concurrently. hashlib and file reads drop
@@ -581,12 +487,12 @@ def distcp_trace(  # noqa: C901, PLR0912, PLR0915
                     raise ValueError(
                         f"[native_ckpt:cli] {relative_path}:{fqn}.chunk.{i} offset={offset}: Got {len(raw)} of {length} bytes\n",
                     )
-                if kind in ("bytes", "scalar"):
+                if kind in ("bytes", "scalar", "raw"):
                     t1 = time.monotonic()
                     raw_blobs[f"{fqn}.bytes.md5sum"] = hashlib.md5(raw).hexdigest()  # noqa: S324
                     if kind == "scalar":
                         decode_scalar(bytemeta[fqn], raw)
-                    else:
+                    elif kind == "bytes":
                         value = _load_bytes_storage_value(raw)
                         flatten_to_entries(f"{fqn}.object", value, local)
                     md5_s += time.monotonic() - t1

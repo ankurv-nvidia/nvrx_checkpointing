@@ -53,6 +53,7 @@ def save(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType]:
         get_checkpoint_tracker_filename=lambda *_args, **_kwargs: "tracker",
         get_rng_state=lambda *_args, **_kwargs: {},
         maybe_save_dataloader_state=lambda *_args, **_kwargs: None,
+        preprocess_fsdp_dtensor_state_dict=lambda _args, state, _model: state,
     )
     global_vars = _module("megatron.training.global_vars", get_args=SimpleNamespace)
     training_utils = _module("megatron.training.utils", print_rank_0=lambda _message: None)
@@ -935,6 +936,7 @@ def test_common_state_serialization_uses_each_save_values(
         _submit_state(save, state, tmp_path / str(iteration)).result(timeout=5)
 
     actual = [state[save._DCP_COMMON_STATE_KEY] for state in writer.roots[0].states]
+    assert all(isinstance(value, bytes) for value in actual)
     assert actual == [b"a" * 100, b"b" * 100, b"c" * 100]
 
 
@@ -1044,7 +1046,7 @@ def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_ap
         assert state is payload
         assert directory == tmp_path / "iter_0000040"
         assert snapshot_id == save_args.iteration
-        assert kwargs == {"async_save": async_save}
+        assert kwargs == {"async_save": async_save, "ckpt_format": "torch_dist"}
         events.append("shared API")
         if async_save:
             save._pending = request = save._PendingSave(future)
@@ -1113,8 +1115,9 @@ def test_legacy_save_completes_omitted_runtime_state_after_loader_sidecar(
 
     iteration = 8
 
-    def save_state(state: dict, _directory: Path, snapshot_id: int, *, async_save: bool) -> None:
+    def save_state(state: dict, _directory: Path, snapshot_id: int, *, async_save: bool, ckpt_format: str) -> None:
         assert not async_save
+        assert ckpt_format == "torch_dist"
         assert snapshot_id == iteration
         captured.append(state)
         events.append("shared API")

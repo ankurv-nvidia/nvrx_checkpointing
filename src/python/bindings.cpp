@@ -1,6 +1,7 @@
 
 #include "binding.h"
 #include "checkpoint.h"
+#include "distcp.h"
 #include "messages.h"
 #include "state.h"
 #include "tensor.h"
@@ -12,11 +13,23 @@
 #include <nanobind/stl/unique_ptr.h>
 #include <nanobind/stl/vector.h>
 
+#include <algorithm>
+#include <cstring>
 #include <future>
+#include <map>
 #include <mutex>
+#include <set>
 
 namespace nb   = nanobind;
 namespace cipc = checkpoint::ipc;
+
+namespace
+{
+using Buffer         = std::vector<char>;
+using DictionaryKeys = std::map<std::string, std::set<std::string>>;
+
+nb::dict StatePythonTypes();
+}    // namespace
 
 static constexpr std::string_view StateTypeName(StateNode::Type const& type)
 {
@@ -75,7 +88,7 @@ struct PythonStateTree
 {
     struct Accessor : PyStateDictAccessor
     {
-        Accessor(StateTree* registry, PythonStateTree* state) : _registry(registry), _state(state) {}
+        Accessor(StateTree* registry, PythonStateTree* state) : _types(StatePythonTypes()), _registry(registry), _state(state) {}
 
         [[nodiscard]] RankTopology GetRankTopo() const override { return _registry->Topo(); }
         [[nodiscard]] std::string  GetNodeId(StateNode::Handle node) const override;
@@ -87,9 +100,22 @@ struct PythonStateTree
         void       RetainQuantHeader(std::unique_ptr<checkpoint::quant::Header> header) override;
         uint64_t   RetainBlobData(std::vector<char> data) override;
 
+        nb::object      CaptureState(std::string const& path, nb::handle value);
+        nb::object      DescribeState(std::string const& path, nb::handle value);
+        nb::object      RestoreState(std::string const& path, nb::handle value);
+        void            RecordContainer(std::string const& path, nb::handle value);
+        void            ReservePath(std::string const& path);
+        void            RegisterBlob(std::string_view path, Buffer bytes);
+        DictionaryKeys  FinishRegistration();
+        nb::dict const& Types() const { return _types; }
+        bool            allowPartial{false};
+
         private:
-        StateTree*       _registry{nullptr};
-        PythonStateTree* _state{nullptr};
+        nb::dict              _types;
+        DictionaryKeys        _keys;
+        std::set<std::string> _paths;
+        StateTree*            _registry{nullptr};
+        PythonStateTree*      _state{nullptr};
     };
 
     explicit PythonStateTree(cipc::SessionId sessionId, RankTopology topology) : _localRegistry(sessionId, std::move(topology)) {}
@@ -134,6 +160,11 @@ struct PythonStateTree
     void RegisterStateDict(nb::dict stateDict)
     {
         ChainAsyncCall([this, stateDict = std::move(stateDict)] mutable {
+            if (!_registered && _localRegistry.IsFinalized())
+            {
+                throw std::runtime_error("Checkpoint state must be registered before registry synchronization");
+            }
+            _registered = true;
             {
                 nb::gil_scoped_acquire acquire;
                 _dictToScan = stateDict;
@@ -198,7 +229,13 @@ struct PythonStateTree
     std::vector<std::vector<char>>                          _blobStorage;
     std::mutex                                              _asyncMutex;
     std::future<void>                                       _async;
+    bool                                                    _registered{false};
+    DictionaryKeys                                          _dictionaryKeys;
 };
+
+using StateOperation = nb::object (PythonStateTree::Accessor::*)(std::string const&, nb::handle);
+
+void ScanStateDictionary(PythonStateTree::Accessor& scan, nb::dict const& state, StateOperation operation);
 }    // namespace
 
 StateNode* PythonStateTree::Accessor::AddDictionaryChild(StateNode::Handle parent, std::string_view name)
@@ -240,6 +277,11 @@ StateNode* PythonStateTree::Accessor::RegisterStateByFQN(std::string_view fqn, S
 StateNode* PythonStateTree::Accessor::RegisterState(StateNode::Handle parent, std::string_view stateName, StateNode::Variant data)
 {
     if (parent == StateNode::Handle::Invalid) { return nullptr; }
+    if (stateName.contains('.'))
+    {
+        auto const prefix = _registry->GetNodeId(parent);
+        return RegisterStateByFQN(prefix.empty() ? std::string(stateName) : fmt::format("{}.{}", prefix, stateName), std::move(data));
+    }
     if (!_registry->IsFinalized())
     {
         auto [exists, childHandle] = _registry->FindChildNodeIfExists(parent, stateName);
@@ -255,7 +297,6 @@ StateNode* PythonStateTree::Accessor::RegisterState(StateNode::Handle parent, st
                 {
                     throw std::runtime_error(fmt::format("State '{}' changed tensor metadata before registry synchronization", path));
                 }
-                bool const fixedBlob = std::holds_alternative<StateNode::FixedSizeBlob>(data);
                 for (auto const& shard : supplied.shards)
                 {
                     if (!RefreshTensorShard(registered, shard, path, "before registry synchronization")) { registered.AddShard(shard); }
@@ -345,10 +386,11 @@ void PythonStateTree::ReleasePythonObjects_()
 
 void PythonStateTree::Scan(StateTree& registry)
 {
-    std::unordered_set<PyObject*> visited;
-
-    Accessor accessor{&registry, this};
-    RegisterStateDictRecr(accessor, StateNode::Handle::Root, _dictToScan, true, visited);
+    if (!_registered) { return; }
+    nb::gil_scoped_acquire acquire;
+    Accessor               accessor{&registry, this};
+    ScanStateDictionary(accessor, _dictToScan, &PythonStateTree::Accessor::CaptureState);
+    _dictionaryKeys = accessor.FinishRegistration();
 }
 
 void PythonStateTree::SaveCheckpoint(cipc::SnapshotId iteration, std::filesystem::path const& dirpath)
@@ -359,356 +401,359 @@ void PythonStateTree::SaveCheckpoint(cipc::SnapshotId iteration, std::filesystem
     OnSnapshotComplete_();
 }
 
-static StateNode::Scalar ScalarState(nb::handle obj)
+namespace
 {
-    if (nb::isinstance<int64_t>(obj)) { return StateNode::Scalar{nb::cast<int64_t>(obj)}; }
-    if (nb::isinstance<double>(obj)) { return StateNode::Scalar{nb::cast<double>(obj)}; }
+nb::dict StatePythonTypes()
+{
+    nb::dict   types;
+    auto const torch          = nb::module_::import_("torch");
+    auto const numpy          = nb::module_::import_("numpy");
+    types["torch"]            = torch;
+    types["numpy"]            = numpy;
+    types["tensor"]           = torch.attr("Tensor");
+    types["enum"]             = nb::module_::import_("enum").attr("Enum");
+    types["namespace"]        = nb::module_::import_("argparse").attr("Namespace");
+    types["simple_namespace"] = nb::module_::import_("types").attr("SimpleNamespace");
+    types["array"]            = numpy.attr("ndarray");
+    types["numpy_scalar"]     = numpy.attr("generic");
+    types["generator"]        = torch.attr("Generator");
+    types["dtype"]            = torch.attr("dtype");
+    types["device"]           = torch.attr("device");
+    return types;
+}
+
+bool StateIsNamespace(nb::handle value, nb::dict const& types)
+{ return nb::isinstance(value, types["namespace"]) || nb::isinstance(value, types["simple_namespace"]); }
+
+bool StateIsMapping(nb::handle value, nb::dict const& types)
+{ return nb::isinstance<nb::dict>(value) || StateIsNamespace(value, types); }
+
+bool StateIsContainer(nb::handle value, nb::dict const& types)
+{ return StateIsMapping(value, types) || nb::isinstance<nb::list>(value) || nb::isinstance<nb::tuple>(value); }
+
+nb::dict StateMapping(nb::handle value, nb::dict const& types)
+{ return StateIsNamespace(value, types) ? nb::cast<nb::dict>(value.attr("__dict__")) : nb::cast<nb::dict>(value); }
+
+std::string StatePath(std::string_view parent, nb::handle key)
+{
+    auto name = Str(nb::str(key));
+    if (name.empty()) { throw std::invalid_argument("Native state keys must have nonempty addresses"); }
+    return parent.empty() ? name : fmt::format("{}.{}", parent, name);
+}
+
+StateNode::Scalar ScalarState(nb::handle obj)
+{
     if (nb::isinstance<bool>(obj)) { return StateNode::Scalar{nb::cast<bool>(obj)}; }
-    throw std::out_of_range("Conversion of nanobind::object to Scalar failed");
-}
-
-static std::vector<char> SliceBlob(nb::handle value)
-{
-    struct SliceData
+    if (nb::isinstance<nb::int_>(obj))
     {
-        int64_t start{};
-        int64_t stop{};
-        int64_t step{};
-    } data{};
-    auto obj                      = nb::cast<nb::slice>(value);
-    auto [start, stop, step, len] = obj.compute(std::numeric_limits<long>::max());
-    data.start                    = start;
-    data.stop                     = stop;
-    data.step                     = step;
-    auto const* begin             = reinterpret_cast<char const*>(&data);    // NOLINT
-    return {begin, begin + sizeof(data)};
-}
-
-static std::vector<char> StringBlob(nb::handle value)
-{
-    auto       string = nb::cast<nb::str>(value);
-    Py_ssize_t len    = 0;
-    auto*      ptr    = PyUnicode_AsWideCharString(string.ptr(), &len);
-    if (ptr == nullptr) { throw nb::python_error(); }
-    auto const*       begin = reinterpret_cast<char const*>(ptr);    // NOLINT
-    std::vector<char> blob(begin, begin + static_cast<size_t>(len * 2));
-    PyMem_Free(ptr);
-    return blob;
-}
-
-static std::vector<char> BytesBlob(nb::handle value)
-{
-    auto const bytes = nb::cast<nb::bytes>(value);
-    return {bytes.c_str(), bytes.c_str() + bytes.size()};
-}
-
-template <typename T, typename TPy> static std::vector<char> TrivialTupleBlob(nb::handle value)
-{
-    auto              obj = nb::cast<TPy>(value);
-    std::vector<char> data(sizeof(T) * obj.size());
-    auto*             ptr = reinterpret_cast<T*>(data.data());                   // NOLINT
-    for (size_t i = 0; i < obj.size(); ++i) { ptr[i] = nb::cast<T>(obj[i]); }    // NOLINT
-    return data;
-}
-
-template <typename TPy> static std::vector<char> StringTupleBlob(nb::handle value)
-{
-    auto   obj  = nb::cast<TPy>(value);
-    size_t size = 0;
-    for (size_t i = 0; i < obj.size(); ++i) { size += (PyObject_Length(obj[i].ptr()) * sizeof(wchar_t)); }
-    std::vector<char> data(size);
-    auto              it = data.begin();
-    for (size_t i = 0; i < obj.size(); ++i)
-    {
-        Py_ssize_t len  = 0;
-        auto*      wide = PyUnicode_AsWideCharString(obj[i].ptr(), &len);
-        if (wide == nullptr) { throw nb::python_error(); }
-        auto* ptr = reinterpret_cast<char*>(wide);          // NOLINT
-        it        = std::copy(ptr, ptr + (len * 2), it);    // NOLINT
-        PyMem_Free(wide);
+        int        overflow    = 0;
+        auto const signedValue = PyLong_AsLongLongAndOverflow(obj.ptr(), &overflow);
+        if (PyErr_Occurred() != nullptr) { throw nb::python_error(); }
+        if (overflow == 0) { return StateNode::Scalar{static_cast<int64_t>(signedValue)}; }
+        if (overflow < 0) { throw std::out_of_range("Checkpoint integer is below the signed 64-bit range"); }
+        auto const unsignedValue = PyLong_AsUnsignedLongLong(obj.ptr());
+        if (PyErr_Occurred() != nullptr) { throw nb::python_error(); }
+        return StateNode::Scalar{static_cast<uint64_t>(unsignedValue)};
     }
-    return data;
+    if (nb::isinstance<nb::float_>(obj)) { return StateNode::Scalar{nb::cast<double>(obj)}; }
+    throw std::invalid_argument("Unsupported checkpoint scalar type");
 }
 
-static std::vector<char> EnumListBlob(nb::list const& obj)
+nb::object ScalarPythonValue(StateNode::Scalar const& scalar)
 {
-    std::vector<int64_t> values(obj.size());
-    for (size_t i = 0; i < obj.size(); ++i) { values[i] = nb::cast<int64_t>(obj[i].attr("value")); }
-    auto const* data = reinterpret_cast<char const*>(values.data());    // NOLINT
-    return {data, data + (sizeof(int64_t) * values.size())};
+    auto const type = scalar.GetType();
+    if (Primitives64Bit::Type::IsUnknown(type)) { return nb::none(); }
+    if (Primitives64Bit::Type::IsBoolean(type)) { return nb::bool_(scalar.Cast<bool>()); }
+    if (Primitives64Bit::Type::IsSigned(type)) { return nb::int_(scalar.Cast<int64_t>()); }
+    if (Primitives64Bit::Type::IsUnsigned(type)) { return nb::int_(scalar.Cast<uint64_t>()); }
+    if (Primitives64Bit::Type::IsFloat(type)) { return nb::float_(scalar.Cast<double>()); }
+    throw std::invalid_argument("Unsupported checkpoint scalar type");
 }
 
-static std::vector<char> PythonRngStateBlob(nb::tuple const& tuple)
+nb::object StateTuple(nb::handle target, nb::list const& values)
+{ return nb::hasattr(target, "_fields") ? nb::borrow<nb::object>(target.type())(*values) : nb::borrow<nb::object>(target.type())(values); }
+
+nb::object RegisterStateDictRecr(PythonStateTree::Accessor&     scan,
+                                 nb::handle                     value,
+                                 std::string const&             path,
+                                 StateOperation                 operation,
+                                 std::unordered_set<PyObject*>& active,
+                                 size_t                         depth)
 {
-    auto              state = nb::cast<nb::tuple>(tuple[1]);
-    std::vector<char> data((state.size() + 1) * sizeof(int64_t));
-    auto*             ptr = reinterpret_cast<int64_t*>(data.data());    // NOLINT
-    ptr[0]                = nb::cast<int64_t>(tuple[0]);                // NOLINT
-    for (size_t i = 0; i < state.size(); i++)
+    if (depth > 100) { throw std::invalid_argument("Native checkpoint nesting exceeds the supported depth"); }
+    auto const& types = scan.Types();
+    if (!StateIsContainer(value, types)) { return (scan.*operation)(path, value); }
+    if (!active.insert(value.ptr()).second) { throw std::invalid_argument("Native state contains a recursive container"); }
+    if (operation == &PythonStateTree::Accessor::CaptureState) { scan.RecordContainer(path, value); }
+    if (StateIsMapping(value, types))
     {
-        ptr[i + 1] = nb::cast<int64_t>(state[i]);    // NOLINT
+        auto mapping = StateMapping(value, types);
+        for (auto key : mapping.keys())
+        {
+            auto previous = nb::borrow<nb::object>(mapping[key]);
+            auto restored = RegisterStateDictRecr(scan, previous, StatePath(path, key), operation, active, depth + 1);
+            if (!restored.is(previous)) { mapping[key] = restored; }
+        }
+        active.erase(value.ptr());
+        return nb::borrow<nb::object>(value);
     }
-    return data;
+    bool const tuple  = nb::isinstance<nb::tuple>(value);
+    auto       result = nb::borrow<nb::object>(value);
+    for (size_t index = 0; index < nb::len(value); ++index)
+    {
+        auto previous = nb::borrow<nb::object>(value[index]);
+        auto restored = RegisterStateDictRecr(scan, previous, StatePath(path, nb::int_(index)), operation, active, depth + 1);
+        if (restored.is(previous)) { continue; }
+        if (tuple && result.is(value)) { result = nb::list(value); }
+        result[index] = restored;
+    }
+    active.erase(value.ptr());
+    return tuple && !result.is(value) ? StateTuple(value, nb::cast<nb::list>(result)) : nb::borrow<nb::object>(value);
 }
 
-static std::vector<char> NumPyRngStateBlob(nb::tuple const& tuple)
+void ScanStateDictionary(PythonStateTree::Accessor& scan, nb::dict const& state, StateOperation operation)
 {
-    auto       name    = nb::cast<nb::str>(tuple[0]);
-    auto       state   = nb::cast<nb::ndarray<uint32_t>>(tuple[1]);
-    auto       state1  = nb::cast<int64_t>(tuple[2]);
-    auto       state2  = nb::cast<int64_t>(tuple[3]);
-    auto       state3  = nb::cast<float>(tuple[4]);
-    Py_ssize_t len     = 0;
-    auto*      nameptr = reinterpret_cast<char*>(PyUnicode_AsWideCharString(name.ptr(), &len));    // NOLINT
-    if (nameptr == nullptr) { throw nb::python_error(); }
-    auto rngNameLen = static_cast<uint16_t>(len);
-
-    auto size
-        = sizeof(rngNameLen) + (rngNameLen * sizeof(wchar_t)) + (state.size() * sizeof(uint32_t)) + (sizeof(int64_t) * 2) + sizeof(float);
-    std::vector<char> data(size);
-    size_t            offset = 0;
-    auto              append = [&](void const* source, size_t bytes) {
-        std::memcpy(data.data() + offset, source, bytes);
-        offset += bytes;
-    };
-    append(&rngNameLen, sizeof(rngNameLen));
-    append(nameptr, rngNameLen * sizeof(wchar_t));
-    append(state.data(), state.size() * sizeof(uint32_t));
-    append(&state1, sizeof(state1));
-    append(&state2, sizeof(state2));
-    append(&state3, sizeof(state3));
-
-    assert(offset == size);
-    PyMem_Free(nameptr);
-    return data;
+    std::unordered_set<PyObject*> active;
+    static_cast<void>(RegisterStateDictRecr(scan, state, {}, operation, active, 0));
 }
 
-static bool IsEnum(nb::handle const& obj)
+std::string_view BlobPythonBytes(StateNode::DynamicSizeBlob const& blob)
 {
-    static auto Enum = nb::module_::import_("enum").attr("Enum");
-    return nb::isinstance(obj, Enum);
+    if (blob.storageSize != 0 && blob.handle == 0) { throw std::invalid_argument("Checkpoint blob has no backing storage"); }
+    return {reinterpret_cast<char const*>(blob.handle), static_cast<size_t>(blob.storageSize)};    // NOLINT
 }
 
-static bool IsEnumList(nb::list const& obj)
+void FillTensorDestination(StateNode const& node, nb::handle target, nb::dict const& types)
 {
-    return std::ranges::all_of(obj, [](auto const& item) { return IsEnum(item) && nb::isinstance<int64_t>(item.attr("value")); });
+    auto const& tensor = std::get<DTensor>(node.data);
+    nb::object  destination
+        = nb::hasattr(target, "_local_tensor") ? nb::object(target.attr("_local_tensor")) : nb::borrow<nb::object>(target);
+    if (tensor.shards.empty())
+    {
+        if (nb::cast<uint64_t>(destination.attr("numel")()) == 0) { return; }
+        throw std::invalid_argument("Loaded tensor has no local storage");
+    }
+    if (tensor.shards.size() != 1) { throw std::invalid_argument("Dense tensor destination requires one local shard"); }
+    auto const& shard = *tensor.shards.begin();
+    if (nb::cast<uint64_t>(destination.attr("numel")()) * Tensor::GetDTypeSize(tensor.durableDtype) != shard.storageSize)
+    {
+        throw std::invalid_argument("Loaded tensor size does not match destination storage");
+    }
+    if (shard.storageSize == 0) { return; }
+    auto const raw   = nb::bytes(reinterpret_cast<char const*>(shard.handle), static_cast<size_t>(shard.storageSize));    // NOLINT
+    auto const torch = types["torch"];
+    auto       value = torch.attr("frombuffer")(nb::module_::import_("builtins").attr("bytearray")(raw),
+                                                nb::arg("dtype") = TorchDtypeObject(tensor.durableDtype));
+    destination.attr("detach")().attr("copy_")(value.attr("reshape")(destination.attr("shape")));
 }
+}    // namespace
 
-static bool IsSimpleNamespace(nb::handle obj)
+void PythonStateTree::Accessor::RecordContainer(std::string const& path, nb::handle value)
 {
-    static auto Namespace = nb::module_::import_("types").attr("SimpleNamespace");
-    return nb::isinstance(obj, Namespace);
-}
-
-static bool IsArgParseNamespace(nb::handle obj)
-{
-    static auto Namespace = nb::module_::import_("argparse").attr("Namespace");
-    return nb::isinstance(obj, Namespace);
-}
-
-static bool IsNamespace(nb::handle obj)
-{ return IsSimpleNamespace(obj) || IsArgParseNamespace(obj); }
-
-static bool IsPythonRngState(nb::tuple const& tupleObj)
-{
-    if (tupleObj.size() != 3) { return false; }
-    if (!nb::isinstance<nb::int_>(tupleObj[0])) { return false; }
-    if (!nb::isinstance<nb::tuple>(tupleObj[1])) { return false; }
-    if (!tupleObj[2].is_none()) { return false; }
-    auto stateTuple = nb::cast<nb::tuple>(tupleObj[1]);
-    return std::ranges::all_of(stateTuple, [](auto&& i) { return nb::isinstance<nb::int_>(i); });
-}
-
-static bool IsNumPyRngState(nb::tuple const& tupleObj)
-{
-    static constexpr size_t NumpyTupleSize = 5;
-    if (tupleObj.size() != NumpyTupleSize) { return false; }
-    if (!nb::isinstance<nb::str>(tupleObj[0])) { return false; }
-    if (!nb::isinstance<nb::ndarray<uint32_t>>(tupleObj[1])) { return false; }
-    if (!nb::isinstance<nb::int_>(tupleObj[2])) { return false; }
-    if (!nb::isinstance<nb::int_>(tupleObj[3])) { return false; }
-    if (!nb::isinstance<nb::float_>(tupleObj[4])) { return false; }
-    return true;
-}
-
-static void RegisterStateDictRecrContainerItem(PyStateDictAccessor&           scan,    // NOLINT(readability-function-cognitive-complexity)
-                                               StateNode::Handle              node,
-                                               bool                           recursive,
-                                               std::unordered_set<PyObject*>& visited,
-                                               nb::str const&                 key,
-                                               nb::handle const&              val)
-{
-    // check if nonetype
-    if (val.is_none()) { return; }
-    std::string_view keyView = StrView(key);
-    if (!nb::isinstance<nb::str>(key) && !nb::isinstance<int64_t>(key))
+    auto& signature = _keys[path];
+    if (StateIsMapping(value, _types))
+    {
+        for (auto key : StateMapping(value, _types).keys()) { signature.insert(Str(nb::str(key))); }
+    }
+    else
+    {
+        for (size_t index = 0; index < nb::len(value); ++index) { signature.insert(std::to_string(index)); }
+    }
+    if (_registry->IsFinalized() && (!_state->_dictionaryKeys.contains(path) || _state->_dictionaryKeys.at(path) != signature))
     {
         throw std::runtime_error(
-            fmt::format("[TODO]StateDict::Register] {} key = {} is not string or int\n", scan.GetNodeId(node), keyView));
+            fmt::format("Checkpoint dictionary keys changed after registry synchronization: {}", path.empty() ? "<root>" : path));
     }
+}
 
-    if (nb::isinstance<int64_t>(val) || nb::isinstance<double>(val) || nb::isinstance<bool>(val))
-    {    //
-        scan.RegisterState(node, keyView, ScalarState(val));
-    }
-    else if (nb::isinstance<nb::str>(val)) { scan.RegisterState(node, keyView, StringBlob(val)); }
-    else if (nb::isinstance<nb::bytes>(val)) { scan.RegisterState(node, keyView, BytesBlob(val)); }
-    else if (IsEnum(val))
+DictionaryKeys PythonStateTree::Accessor::FinishRegistration()
+{
+    if (_registry->IsFinalized() && _state->_dictionaryKeys.size() != _keys.size())
     {
-        if (!nb::isinstance<int64_t>(val.attr("value")))
-        {
-            throw std::runtime_error("[TODO][StateDict::Register] Only Integer enums supported");
-        }
-        scan.RegisterState(node, keyView, StateNode::Scalar{nb::cast<int64_t>(val.attr("value"))});
+        throw std::runtime_error("Checkpoint dictionary keys changed after registry synchronization");
     }
-    else if (nb::isinstance<nb::tuple>(val))
+    return std::move(_keys);
+}
+
+void PythonStateTree::Accessor::ReservePath(std::string const& path)
+{
+    for (auto position = path.find('.'); position != std::string::npos; position = path.find('.', position + 1))
     {
-        auto tupleSize = nb::cast<nb::tuple>(val).size();
-        auto tupleObj  = nb::cast<nb::tuple>(val);
-        if (tupleSize == 0) { return; }
-        if (IsPythonRngState(tupleObj)) { scan.RegisterState(node, keyView, PythonRngStateBlob(tupleObj)); }
-        else if (IsNumPyRngState(tupleObj)) { scan.RegisterState(node, keyView, NumPyRngStateBlob(tupleObj)); }
-        else if (IsTuple<nb::str, nb::tuple>(tupleObj)) { scan.RegisterState(node, keyView, StringTupleBlob<nb::tuple>(tupleObj)); }
-        else if (IsTuple<int64_t, nb::tuple>(tupleObj))
+        if (_paths.contains(path.substr(0, position)))
         {
-            scan.RegisterState(node, keyView, TrivialTupleBlob<int64_t, nb::tuple>(tupleObj));
+            throw std::invalid_argument(fmt::format("Native checkpoint addresses overlap at '{}'", path));
         }
-        else if (IsTuple<double, nb::tuple>(tupleObj)) { scan.RegisterState(node, keyView, TrivialTupleBlob<double, nb::tuple>(tupleObj)); }
+    }
+    auto const childPrefix = path + '.';
+    auto const child       = _paths.lower_bound(childPrefix);
+    if ((child != _paths.end() && child->starts_with(childPrefix)) || !_paths.insert(path).second)
+    {
+        throw std::invalid_argument(fmt::format("Native checkpoint addresses overlap at '{}'", path));
+    }
+}
+
+void PythonStateTree::Accessor::RegisterBlob(std::string_view path, Buffer bytes)
+{
+    auto const size   = bytes.size();
+    auto const handle = reinterpret_cast<uint64_t>(bytes.data());
+    auto*      node
+        = RegisterStateByFQN(path, StateNode::DynamicSizeBlob{.replicas = {GetRankTopo().rank}, .handle = handle, .storageSize = size});
+    if (node != nullptr) { RetainBlobData(std::move(bytes)); }
+}
+
+nb::object PythonStateTree::Accessor::CaptureState(std::string const& path, nb::handle value)
+{
+    auto normalized = nb::borrow<nb::object>(value);
+    if (nb::isinstance(normalized, _types["enum"])) { normalized = normalized.attr("value"); }
+    if (nb::isinstance(normalized, _types["numpy_scalar"])) { normalized = normalized.attr("item")(); }
+    bool const sharded = IsTorchShardedState(normalized);
+    if (!sharded) { ReservePath(path); }
+    auto const key = nb::str(path.c_str(), path.size());
+    if (nb::isinstance(normalized, _types["tensor"]) && nb::cast<uint64_t>(normalized.attr("numel")()) == 0) { RegisterBlob(path, {}); }
+    else if (TryRegisterTorchStateDict(*this, StateNode::Handle::Root, key, normalized)) {}
+    else if (nb::isinstance<bool>(normalized) || nb::isinstance<nb::int_>(normalized) || nb::isinstance<nb::float_>(normalized))
+    {
+        RegisterStateByFQN(path, ScalarState(normalized));
+    }
+    else if (normalized.is_none()) { RegisterStateByFQN(path, StateNode::Scalar{nullptr}); }
+    else if (nb::isinstance<nb::str>(normalized))
+    {
+        auto const text = StrView(nb::cast<nb::str>(normalized));
+        RegisterBlob(path, Buffer(text.begin(), text.end()));
+    }
+    else if (nb::isinstance<nb::bytes>(normalized))
+    {
+        auto const bytes = nb::cast<nb::bytes>(normalized);
+        RegisterBlob(path, Buffer(bytes.c_str(), bytes.c_str() + bytes.size()));
+    }
+    else if (PyMemoryView_Check(normalized.ptr()))
+    {
+        Py_buffer buffer{};
+        if (PyObject_GetBuffer(normalized.ptr(), &buffer, PyBUF_CONTIG_RO) != 0) { throw nb::python_error(); }
+        auto   release = std::unique_ptr<Py_buffer, decltype(&PyBuffer_Release)>(&buffer, &PyBuffer_Release);
+        Buffer bytes(static_cast<size_t>(buffer.len));
+        if (!bytes.empty()) { std::memcpy(bytes.data(), buffer.buf, bytes.size()); }
+        RegisterBlob(path, std::move(bytes));
+    }
+    else if (nb::isinstance(normalized, _types["array"]))
+    {
+        auto const dtype = normalized.attr("dtype");
+        if (nb::cast<bool>(dtype.attr("hasobject")) || !dtype.attr("fields").is_none())
+        {
+            throw std::invalid_argument("Native state supports NumPy arrays with primitive dtypes");
+        }
+        auto const bytes = nb::cast<nb::bytes>(normalized.attr("tobytes")());
+        RegisterBlob(path, Buffer(bytes.c_str(), bytes.c_str() + bytes.size()));
+    }
+    else if (nb::isinstance(normalized, _types["device"]))
+    {
+        auto const name = Str(nb::str(normalized));
+        RegisterBlob(path, Buffer(name.begin(), name.end()));
+    }
+    else
+    {
+        throw std::invalid_argument(fmt::format("Unsupported native checkpoint value type: {}", nb::str(value.type())));
+    }
+    return nb::borrow<nb::object>(value);
+}
+
+nb::object PythonStateTree::Accessor::DescribeState(std::string const& path, nb::handle value)
+{
+    if (!TryRegisterTorchLoadStateDict(*this, nb::str(path.c_str(), path.size()), value)) { RegisterStateByFQN(path, std::monostate{}); }
+    return nb::borrow<nb::object>(value);
+}
+
+nb::object PythonStateTree::Accessor::RestoreState(std::string const& path, nb::handle target)
+{
+    auto const handle = _registry->FindNodeByFQN(path);
+    if (handle == StateNode::Handle::Invalid || _registry->GetNode(handle).GetType() == StateNode::Type::Invalid)
+    {
+        if (!allowPartial && !(nb::hasattr(target, "device_mesh") && target.attr("device_mesh").attr("get_coordinate")().is_none()))
+        {
+            throw std::invalid_argument("Missing checkpoint value: " + path);
+        }
+        return nb::borrow<nb::object>(target);
+    }
+    auto const& node = _registry->GetNode(handle);
+    if (std::holds_alternative<DTensor>(node.data))
+    {
+        if (!nb::isinstance(target, _types["tensor"]))
+        {
+            throw std::invalid_argument("Checkpoint tensor has no tensor destination: " + path);
+        }
+        FillTensorDestination(node, target, _types);
+        return nb::borrow<nb::object>(target);
+    }
+    auto       prototype = nb::isinstance(target, _types["enum"]) ? nb::object(target.attr("value")) : nb::borrow<nb::object>(target);
+    nb::object value;
+    if (auto const* scalar = std::get_if<StateNode::Scalar>(&node.data))
+    {
+        if (Primitives64Bit::Type::IsUnknown(scalar->GetType())) { return nb::none(); }
+        value = nb::isinstance(target, _types["dtype"]) ? TorchDtypeObject(static_cast<Tensor::DType>(scalar->Cast<int64_t>()))
+                                                        : ScalarPythonValue(*scalar);
+    }
+    else if (auto const* blob = std::get_if<StateNode::DynamicSizeBlob>(&node.data))
+    {
+        auto const raw = BlobPythonBytes(*blob);
+        if (nb::isinstance(target, _types["tensor"]))
+        {
+            if (!raw.empty() || nb::cast<uint64_t>(target.attr("numel")()) != 0)
+            {
+                throw std::invalid_argument("Checkpoint blob does not match an empty tensor destination: " + path);
+            }
+            return nb::borrow<nb::object>(target);
+        }
+        if (nb::isinstance<nb::str>(prototype)) { value = nb::str(raw.data(), raw.size()); }
+        else if (nb::isinstance<nb::bytes>(prototype)) { value = nb::bytes(raw.data(), raw.size()); }
+        else if (PyMemoryView_Check(prototype.ptr()))
+        {
+            value = nb::module_::import_("builtins").attr("memoryview")(nb::bytes(raw.data(), raw.size()));
+        }
+        else if (nb::isinstance(target, _types["device"])) { value = _types["torch"].attr("device")(nb::str(raw.data(), raw.size())); }
+        else if (nb::isinstance(target, _types["array"]))
+        {
+            auto values = _types["numpy"].attr("frombuffer")(nb::bytes(raw.data(), raw.size()), nb::arg("dtype") = target.attr("dtype"));
+            _types["numpy"].attr("copyto")(target, values.attr("reshape")(target.attr("shape")));
+            return nb::borrow<nb::object>(target);
+        }
+        else if (nb::isinstance(target, _types["generator"]))
+        {
+            auto bytes = nb::module_::import_("builtins").attr("bytearray")(nb::bytes(raw.data(), raw.size()));
+            auto state = _types["torch"].attr("frombuffer")(bytes, nb::arg("dtype") = _types["torch"].attr("uint8"));
+            target.attr("set_state")(state);
+            return nb::borrow<nb::object>(target);
+        }
         else
         {
-            throw std::runtime_error(
-                fmt::format("[TODO]StateDict::Register] Unsupported tuple element type for key: {} obj = {}", key, nb::str(tupleObj)));
-        }
-    }
-    else if (nb::isinstance<nb::slice>(val)) { scan.RegisterState(node, keyView, SliceBlob(val)); }
-    else if (nb::isinstance<nb::list>(val))
-    {
-        auto listObj = nb::cast<nb::list>(val);
-        if (listObj.empty()) { return; }
-        // Post-`apply_factories` DTensor lists land here — register each
-        // element under its own FQN before the generic per-element-type checks
-        // below get a chance to mis-classify them (a list of DTensor
-        // instances trips `Unsupported list element type`).
-        if (TryRegisterTorchStateDictList(scan, node, key, listObj)) { return; }
-        if (IsTuple<nb::str, nb::list>(listObj)) { scan.RegisterState(node, keyView, StringTupleBlob<nb::list>(listObj)); }
-        else if (IsTuple<int64_t, nb::list>(listObj)) { scan.RegisterState(node, keyView, TrivialTupleBlob<int64_t, nb::list>(listObj)); }
-        else if (IsTuple<double, nb::list>(listObj)) { scan.RegisterState(node, keyView, TrivialTupleBlob<double, nb::list>(listObj)); }
-        else if (IsEnumList(listObj)) { scan.RegisterState(node, keyView, EnumListBlob(listObj)); }
-        else if (IsTuple<nb::dict, nb::list>(listObj))
-        {
-            if (recursive)
-            {
-                for (size_t i = 0; i < listObj.size(); ++i)
-                {
-                    auto                   item      = listObj[i];
-                    auto*                  child     = scan.AddDictionaryChild(node, fmt::format("{}.[list]#{}", keyView, i));
-                    auto                   childDict = nb::cast<nb::dict>(item);
-                    nb::gil_scoped_release release;
-                    // TODO_NO_REPARENT : We need to traverse the dictionary even if the node isnt in the snapshotTree
-                    RegisterStateDictRecr(
-                        scan, child == nullptr ? StateNode::Handle::Invalid : child->handle, childDict, recursive, visited);
-                }
-            }
-        }
-        else if (IsTuple<nb::list, nb::list>(listObj))
-        {
-            if (recursive)
-            {
-                for (size_t i = 0; i < listObj.size(); ++i)
-                {
-                    auto item = nb::cast<nb::list>(listObj[i]);
-                    for (size_t j = 0; j < item.size(); ++j)
-                    {
-                        auto const elementKey = fmt::format("{}.[list]#{}.[list]#{}", keyView, i, j);
-                        auto const element    = nb::borrow<nb::object>(item[j]);
-                        RegisterStateDictRecrContainerItem(
-                            scan, node, recursive, visited, nb::str(elementKey.c_str(), elementKey.size()), element);
-                    }
-                }
-            }
-        }
-        else
-        {
-            throw std::runtime_error(
-                fmt::format("[TODO]StateDict::Register] Unsupported list element type for key: {} obj = {}", key, nb::str(listObj)));
-        }
-    }
-    else if (TryRegisterTorchStateDict(scan, node, key, val)) {}
-    else if (recursive)
-    {
-        if (nb::isinstance<nb::dict>(val))
-        {
-            auto*                  child     = scan.AddDictionaryChild(node, keyView);
-            auto                   childDict = nb::cast<nb::dict>(val);
-            nb::gil_scoped_release release;
-            // TODO_NO_REPARENT : We need to traverse the dictionary even if the node isnt in the snapshotTree
-            RegisterStateDictRecr(scan, child == nullptr ? StateNode::Handle::Invalid : child->handle, childDict, recursive, visited);
-        }
-        // if namespace
-        else if (IsNamespace(val))
-        {
-            auto*                  child     = scan.AddDictionaryChild(node, keyView);
-            auto                   childDict = nb::cast<nb::dict>(val.attr("__dict__"));
-            nb::gil_scoped_release release;
-            // TODO_NO_REPARENT : We need to traverse the dictionary even if the node isnt in the snapshotTree
-            RegisterStateDictRecr(scan, child == nullptr ? StateNode::Handle::Invalid : child->handle, childDict, recursive, visited);
+            throw std::invalid_argument("Checkpoint blob has no supported destination type: " + path);
         }
     }
     else
     {
-        fmt::print(stderr,
-                   "[native_ckpt:cli][TODO][StateDict::Register] Skipping unsupported type for key: {} type={}\n",
-                   keyView,
-                   nb::str(val.type()));
+        throw std::invalid_argument("Checkpoint value has no supported destination: " + path);
     }
+    if (nb::isinstance(target, _types["enum"])) { return nb::borrow<nb::object>(target.type())(value); }
+    if (nb::isinstance(target, _types["numpy_scalar"])) { return nb::borrow<nb::object>(target.type())(value); }
+    return value;
 }
 
-void RegisterStateDictRecr(PyStateDictAccessor&           scan,
-                           StateNode::Handle              node,
-                           nb::dict const&                container,
-                           bool                           recursive,
-                           std::unordered_set<PyObject*>& visited)
+void LoadPythonCheckpoint(PythonStateTree& self, std::filesystem::path const& path, nb::dict const& state, bool allowPartial)
 {
-    if (visited.contains(container.ptr())) { return; }
-    visited.insert(container.ptr());
-
-    std::optional<nb::list> keys;
-    size_t                  keyCount = 0;
     {
-        nb::gil_scoped_acquire acquire;
-        keys.emplace(container.attr("keys")());
-        keyCount = keys->size();
+        nb::gil_scoped_release release;
+        self.WaitForAsyncCalls();
     }
-    try
+    auto const&               source = self.SnapshotRegistry();
+    StateTree                 registry(source.SessionId(), source.Topo());
+    PythonStateTree::Accessor accessor(&registry, &self);
+    ScanStateDictionary(accessor, state, &PythonStateTree::Accessor::DescribeState);
+    std::vector<ByteStorage> storage;
     {
-        for (size_t index = 0; index < keyCount; ++index)
-        {
-            nb::gil_scoped_acquire acquire;
-            auto                   key   = nb::borrow<nb::object>((*keys)[index]);
-            auto                   value = nb::borrow<nb::object>(container[key]);
-            try
-            {
-                RegisterStateDictRecrContainerItem(scan, node, recursive, visited, nb::str(key), value);
-            } catch (std::exception const& e)
-            {
-                fmt::print(stderr,
-                           "[native_ckpt:cli][ERROR] Error processing prefix = {}, key: {}: {}\n",
-                           scan.GetNodeId(node),
-                           nb::str(key),
-                           e.what());
-                throw;
-            }
-        }
-    } catch (...)
-    {
-        nb::gil_scoped_acquire acquire;
-        keys.reset();
-        throw;
+        nb::gil_scoped_release release;
+        storage = checkpoint::distcp::ReadCheckpoint(path, registry, allowPartial);
     }
-    {
-        nb::gil_scoped_acquire acquire;
-        keys.reset();
-    }
+    accessor.allowPartial = allowPartial;
+    ScanStateDictionary(accessor, state, &PythonStateTree::Accessor::RestoreState);
 }
 
 static void RegisterStateDict(PythonStateTree& self, nb::dict const& stateDict)
@@ -724,9 +769,6 @@ static void SaveAsync(PythonStateTree& self, int iteration, std::filesystem::pat
     self.ChainAsyncCall([&self, iteration, dirpath] { self.SaveCheckpoint(static_cast<cipc::SnapshotId>(iteration), dirpath); });
 }
 
-static void LoadPythonCheckpoint(PythonStateTree& self, std::filesystem::path const& path, nb::dict const& state, bool allowPartial)
-{}
-
 NB_MODULE(checkpoint, m)    // NOLINT
 {
     m.def(
@@ -737,7 +779,6 @@ NB_MODULE(checkpoint, m)    // NOLINT
         },
         nb::arg("session_id"),
         nb::arg("iteration"));
-
     auto cls = nb::class_<PythonStateTree>(std::move(m), "model_state");
 
     cls.def_static(
@@ -827,14 +868,5 @@ NB_MODULE(checkpoint, m)    // NOLINT
                  nb::gil_scoped_release release;
                  self.WaitForAsyncCalls();
              })
-        .def(
-            "load_checkpoint",
-            [](PythonStateTree& self, std::filesystem::path const& path, nb::dict const& state, bool allowPartial) {
-                nb::gil_scoped_release release;
-                LoadPythonCheckpoint(self, path, state, allowPartial);
-            },
-            nb::arg("path"),
-            nb::arg("state_dict"),
-            nb::arg("allow_partial_load"));
-    ;
+        .def("load_checkpoint", &LoadPythonCheckpoint, nb::arg("path"), nb::arg("state_dict"), nb::arg("allow_partial_load"));
 }
