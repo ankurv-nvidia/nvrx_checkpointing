@@ -34,7 +34,7 @@ pytestmark = [
 
 _SESSION_IDS = count(90000)
 _COMMON_STATE_KEY = "common_state/shard_0_1"
-_SCALAR, _DYNAMIC_BLOB, _DTENSOR, _FIXED_BLOB = 2, 3, 5, 6
+_SCALAR, _DYNAMIC_BLOB, _DTENSOR = 2, 3, 5
 _SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "registry_tree.py"
 _SPEC = importlib.util.spec_from_file_location("snapshot_registry_tree", _SCRIPT)
 assert _SPEC is not None
@@ -97,8 +97,14 @@ def _state(rank: int, iteration: int, length: int) -> dict[str, object]:
             torch.arange(8, dtype=torch.float32) + iteration * 10,
             replica_id=(rank + 1, 7),
         ),
-        "rng_state": ShardedObject("rng_state", {"iteration": iteration}, (2,), (0,), replica_id=rank + 1),
-        "rng_state_next": ShardedObject("rng_state", {"iteration": iteration, "part": 1}, (2,), (1,), replica_id=rank + 1),
+        "rng_state": ShardedObject("rng_state", {"iteration": iteration, "payload": "x" * length}, (2,), (0,), replica_id=rank + 1),
+        "rng_state_next": ShardedObject(
+            "rng_state",
+            {"iteration": iteration, "part": 1, "payload": "x" * length},
+            (2,),
+            (1,),
+            replica_id=rank + 1,
+        ),
         "step": iteration,
         "path": b"run/" + b"x" * length,
         _COMMON_STATE_KEY: _serialize({"iteration": iteration, "message": "x" * length}),
@@ -125,16 +131,17 @@ def _assert_file_coverage(directory: Path, metadata: Any) -> None:
 
 def _assert_plan_ownership(plans: list[Any]) -> None:
     entries = [_entries(plan) for plan in plans]
-    counts = Counter(key for rank_entries in entries for key, (kind, _) in rank_entries.items() if kind != _FIXED_BLOB)
-    assert counts == dict.fromkeys(("weight", "step", "path", _COMMON_STATE_KEY), 1)
-    assert {key for rank_entries in entries for key, (kind, _) in rank_entries.items() if kind == _FIXED_BLOB} == {"rng_state"}
+    counts = Counter(key for rank_entries in entries for key in rank_entries)
+    assert counts == dict.fromkeys(("weight", "step", "path", _COMMON_STATE_KEY, "rng_state/shard_0_2", "rng_state/shard_1_2"), 1)
     initial_blob_sizes = {
         "path": len(b"run/x"),
         _COMMON_STATE_KEY: len(_serialize({"iteration": 0, "message": "x"})),
+        "rng_state/shard_0_2": len(_serialize({"iteration": 0, "payload": "x"})),
+        "rng_state/shard_1_2": len(_serialize({"iteration": 0, "part": 1, "payload": "x"})),
     }
     for rank, rank_entries in enumerate(entries):
         for key, (kind, value) in rank_entries.items():
-            if kind in {_DTENSOR, _FIXED_BLOB}:
+            if kind == _DTENSOR:
                 assert {shard.rank for shard in value.shards} == {rank}
             else:
                 assert kind in {_SCALAR, _DYNAMIC_BLOB}
@@ -143,22 +150,14 @@ def _assert_plan_ownership(plans: list[Any]) -> None:
                     assert value.value[1] == 0
                 else:
                     assert value.storage_size == initial_blob_sizes[key]
-    fixed_shards = Counter(
-        shard.ranges
-        for rank_entries in entries
-        for kind, value in rank_entries.values()
-        if kind == _FIXED_BLOB
-        for shard in value.shards
-    )
-    assert fixed_shards == {((0, 1),): 1, ((1, 2),): 1}
     fixed_bytes = sum(
         shard.storage_size
         for rank_entries in entries
         for kind, value in rank_entries.values()
-        if kind in {_DTENSOR, _FIXED_BLOB}
+        if kind == _DTENSOR
         for shard in value.shards
     )
-    assert fixed_bytes == 8 * 4 + len(_serialize({"iteration": 0})) + len(_serialize({"iteration": 0, "part": 1}))
+    assert fixed_bytes == 8 * 4
 
 
 def test_plan_waits_for_registration_and_selects_each_value_once(tmp_path: Path) -> None:
@@ -187,7 +186,7 @@ def test_plan_waits_for_registration_and_selects_each_value_once(tmp_path: Path)
     _assert_plan_ownership(plans)
     assert not list(tmp_path.glob("iter_*"))
 
-    for iteration, length in enumerate((10, 4096), 1):
+    for iteration, length in enumerate((10, 4096, 1), 1):
         directory = tmp_path / f"iter_{iteration:07d}"
         for rank, root in enumerate(roots):
             root.register_state_dict(_state(rank, iteration, length))
@@ -199,10 +198,17 @@ def test_plan_waits_for_registration_and_selects_each_value_once(tmp_path: Path)
         loaded = {"weight": torch.zeros(8, dtype=torch.float32)}
         dcp.load(loaded, checkpoint_id=str(directory))
         torch.testing.assert_close(loaded["weight"], torch.arange(8, dtype=torch.float32) + iteration * 10)
-        assert _load_object(directory, "rng_state/shard_0_2") == {"iteration": iteration}
-        assert _load_object(directory, "rng_state/shard_1_2") == {"iteration": iteration, "part": 1}
-        assert _load_object(directory, _COMMON_STATE_KEY) == {"iteration": iteration, "message": "x" * length}
         metadata = dcp.FileSystemReader(directory).read_metadata()
+        objects = {
+            "rng_state/shard_0_2": {"iteration": iteration, "payload": "x" * length},
+            "rng_state/shard_1_2": {"iteration": iteration, "part": 1, "payload": "x" * length},
+        }
+        for key, value in objects.items():
+            assert _load_object(directory, key) == value
+            entries = [entry for index, entry in metadata.storage_data.items() if index.fqn == key]
+            assert len(entries) == 1
+            assert entries[0].length == len(_serialize(value))
+        assert _load_object(directory, _COMMON_STATE_KEY) == {"iteration": iteration, "message": "x" * length}
         path_entries = [entry for index, entry in metadata.storage_data.items() if index.fqn == "path"]
         assert len(path_entries) == 1
         entry = path_entries[0]
@@ -211,27 +217,6 @@ def test_plan_waits_for_registration_and_selects_each_value_once(tmp_path: Path)
         _assert_file_coverage(directory, metadata)
         for rank, plan in enumerate(plans):
             assert _entries(_read_plan(session_id, rank, tmp_path)) == _entries(plan)
-
-
-@pytest.mark.parametrize(
-    ("sizes", "shape", "error"),
-    [
-        ((3, 4), (1,), "replicas have inconsistent sizes"),
-        ((3, 3), (2,), "incomplete global shard coverage"),
-    ],
-)
-def test_fixed_blob_planning_rejects_invalid_global_metadata(
-    sizes: tuple[int, int], shape: tuple[int, ...], error: str,
-) -> None:
-    roots = _roots(next(_SESSION_IDS))
-    for rank, root in enumerate(roots):
-        value = ShardedObject("objects", None, shape, (0,), replica_id=rank + 1)
-        vars(value)["_nvrx_serialized_blob"] = b"x" * sizes[rank]
-        root.register_state_dict({"objects": value})
-        root.finalize_registry()
-    for root in roots:
-        with pytest.raises(RuntimeError, match=error):
-            root.wait_for_async_completion()
 
 
 @pytest.mark.parametrize("replicated", [True, False])
@@ -339,8 +324,7 @@ def test_capture_refreshes_only_selected_values_using_checkpoint_keys(tmp_path: 
         if "model.weight" not in plans[rank]:
             del supplied["source_only"]
         for index in range(2):
-            selected = plans[rank].get("objects")
-            if selected is None or not any(shard.ranges == ((index, index + 1),) for shard in selected[1].shards):
+            if f"objects/shard_{index}_2" not in plans[rank]:
                 del supplied[f"object{index}"]
         assert len(supplied) < len(state(1))
         supplied.setdefault("source_only", {})["weight"] = torch.full((2,), -100.0)

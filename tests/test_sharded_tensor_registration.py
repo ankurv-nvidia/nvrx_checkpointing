@@ -5,14 +5,16 @@
 from __future__ import annotations
 
 import gc
+import io
 import os
+import random
 import subprocess
 import sys
 import threading
 import time
 import weakref
 from enum import Enum, auto
-from itertools import count
+from itertools import count, pairwise
 from typing import TYPE_CHECKING, ClassVar, Self
 
 import pytest
@@ -429,12 +431,12 @@ def test_register_state_dict_refreshes_when_the_same_dictionary_is_reused() -> N
     state = {"rng_state": ShardedObject("rng_state", {"iteration": 1}, (1,), (0,))}
     root.register_state_dict(state)
     root.finalize_registry()
-    assert root.snapshot_size > 0
+    initial_size = root.snapshot_size
+    assert initial_size > 0
     state["rng_state"] = ShardedObject("rng_state", {"iteration": 2, "payload": "x" * 4096}, (1,), (0,))
 
     root.register_state_dict(state)
-    with pytest.raises(RuntimeError, match=r"changed serialized size after registry synchronization"):
-        _ = root.snapshot_size
+    assert root.snapshot_size > initial_size
 
 
 @pytest.mark.integration
@@ -839,18 +841,52 @@ def test_state_registration_accepts_integer_enum_list() -> None:
 
 @pytest.mark.integration
 @_REQUIRES_CHECKPOINT_SERVER
-def test_register_state_dict_rejects_blob_size_changes() -> None:
-    root = _create_root()
-    initial = ShardedObject("rng_state", {"iteration": 1}, (1,), (0,))
-    state = {"rng_state": initial}
-    root.register_state_dict(state)
-    root.finalize_registry()
-    assert root.snapshot_size > 0
-    fresh = ShardedObject("rng_state", {"iteration": 2, "payload": "x" * 4096}, (1,), (0,))
+@pytest.mark.parametrize("async_save", [False, True])
+def test_save_roundtrips_sharded_rng_state_with_changing_serialized_size(tmp_path: Path, *, async_save: bool) -> None:
+    rng = random.Random(1234)  # noqa: S311
+    states = []
+    sizes = []
+    for _ in range(5):
+        state = [{"random_rng_state": rng.getstate()}]
+        buffer = io.BytesIO()
+        torch.save([state], buffer)
+        states.append(state)
+        sizes.append(len(buffer.getvalue()))
+        for _ in range(624):
+            rng.getrandbits(32)
+    assert any(first > second for first, second in pairwise(sizes))
+    assert any(first < second for first, second in pairwise(sizes))
 
-    root.register_state_dict({"rng_state": fresh})
-    with pytest.raises(RuntimeError, match=r"changed serialized size after registry synchronization"):
-        _ = root.snapshot_size
+    session_id = next(_SESSION_IDS)
+    root = checkpoint.model_state.create_root(session_id, 0, 1, ["localhost"], 1)
+    save = root.save_async if async_save else root.save
+    key = "rng_state/shard_0_1"
+    for iteration, (state, size) in enumerate(zip(states, sizes, strict=True), 1):
+        root.register_state_dict({"rng_state": ShardedObject("rng_state", state, (1,), (0,))})
+        if iteration == 1:
+            root.finalize_registry()
+        assert root.snapshot_size == size
+        directory = tmp_path / f"iter_{iteration:07d}"
+        save(iteration, directory)
+        root.wait_for_async_completion()
+        checkpoint.wait_for_ckpt_finalize(session_id, iteration)
+
+        metadata = dcp.FileSystemReader(directory).read_metadata()
+        assert set(metadata.state_dict_metadata) == {key}
+        entry = next(info for index, info in metadata.storage_data.items() if index.fqn == key)
+        assert entry.length == size
+        loaded = {key: io.BytesIO()}
+        dcp.load(loaded, checkpoint_id=directory)
+        value = loaded[key]
+        if isinstance(value, io.BytesIO):
+            value.seek(0)
+            value = torch.load(value, weights_only=False)
+        assert value == [state]
+        restored = random.Random(0)  # noqa: S311
+        restored.setstate(value[0][0]["random_rng_state"])
+        expected = random.Random(0)  # noqa: S311
+        expected.setstate(state[0]["random_rng_state"])
+        assert [restored.getrandbits(32) for _ in range(16)] == [expected.getrandbits(32) for _ in range(16)]
 
 
 @pytest.mark.integration
@@ -916,16 +952,6 @@ def test_save_preserves_omitted_registered_value(tmp_path: Path, initial: float 
             root.finalize_registry()
         root.save(iteration, tmp_path / f"iter_{iteration:07d}")
         checkpoint.wait_for_ckpt_finalize(session_id, iteration)
-
-
-def test_register_state_dict_rejects_empty_fixed_blob() -> None:
-    root = _create_root()
-    value = ShardedObject("value", None, (1,), (0,))
-    vars(value)["_nvrx_serialized_blob"] = b""
-    root.register_state_dict({"value": value})
-
-    with pytest.raises(RuntimeError, match="Tensor shard storage size must be nonzero"):
-        root.wait_for_async_completion()
 
 
 def test_register_state_dict_rejects_empty_tensor_shard() -> None:

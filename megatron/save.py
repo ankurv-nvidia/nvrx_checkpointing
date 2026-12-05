@@ -132,7 +132,7 @@ def save_state_dict_checkpoint(  # noqa: PLR0913, PLR0917
     content_metadata: dict | None = None,
     verify_integrity: bool = False,
 ) -> _PendingSave | None:
-    """Save complete state with fixed shard structure and serialized-object sizes."""
+    """Save complete state with fixed shard keys and tensor layouts."""
     global _executor, _pending  # noqa: PLW0603
     maybe_finalize_async_save(blocking=True)
     if content_metadata is not None:

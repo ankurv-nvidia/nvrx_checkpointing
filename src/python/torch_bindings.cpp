@@ -887,13 +887,6 @@ static void RegisterShardedObject(PyStateDictAccessor& scan, nb::handle val)
         throw std::runtime_error(fmt::format(
             "ShardedObject '{}' has invalid dimensions; expected at most {} matching shape and offset axes", key, Tensor::MaxDims));
     }
-    StateNode::FixedSizeBlob blob;
-    blob.durableDtype = Tensor::DType::UInt8;
-    TensorShard shard{
-        .rank          = scan.GetRankTopo().rank,
-        .snapshotDtype = Tensor::DType::UInt8,
-        .device        = DeviceId("cpu"),
-    };
     for (size_t axis = 0; axis < shape.size(); ++axis)
     {
         auto const extent = nb::cast<int64_t>(shape[axis]);
@@ -902,14 +895,15 @@ static void RegisterShardedObject(PyStateDictAccessor& scan, nb::handle val)
         {
             throw std::runtime_error(fmt::format("ShardedObject '{}' has an invalid global shape or offset on axis {}", key, axis));
         }
-        blob.fulldim.push_back(static_cast<uint64_t>(extent));
-        shard.sharddim.push_back({.begin = static_cast<uint64_t>(start), .end = static_cast<uint64_t>(start + 1)});
     }
-    auto data         = ShardedObjectBlob(val);
-    shard.storageSize = data.size();
-    shard.handle      = reinterpret_cast<uint64_t>(data.data());
-    blob.AddShard(shard);
-    if (scan.RegisterStateByFQN(key, std::move(blob)) != nullptr) { scan.RetainBlobData(std::move(data)); }
+    auto                       data = ShardedObjectBlob(val);
+    StateNode::DynamicSizeBlob blob{
+        .replicas    = {scan.GetRankTopo().rank},
+        .handle      = reinterpret_cast<uint64_t>(data.data()),
+        .storageSize = data.size(),
+    };
+    auto const uniqueKey = nb::cast<std::string>(val.attr("unique_key"));
+    if (scan.RegisterStateByFQN(uniqueKey, std::move(blob)) != nullptr) { scan.RetainBlobData(std::move(data)); }
 }
 
 static bool CollectShardedTorchTensors(nb::list const& listObj, std::vector<nb::handle>& tensors, std::unordered_set<PyObject*>& ancestors)
