@@ -378,7 +378,8 @@ PY
     if [[ -n "${BASE_TRANSFORMER_ENGINE_VERSION}" ]]; then
         printf '%s\n' "transformer-engine; sys_platform == 'never'" >> "${UV_OVERRIDES}"
     else
-        printf '%s\n' 'transformer-engine==2.21.0' >> "${UV_OVERRIDES}"
+        # A uv override replaces the whole requirement, so the pin keeps the PyTorch and CUDA core extras.
+        printf '%s\n' "transformer-engine[pytorch,core_cu${TMS_CUDA_MAJOR}]==2.21.0" >> "${UV_OVERRIDES}"
     fi
     printf '%s\n' "nvidia-cudnn-frontend[cutedsl]==1.32.0" >> "${UV_OVERRIDES}"
     printf '%s\n' 'tilelang==0.1.15' 'apache-tvm-ffi==0.1.12' 'flash-linear-attention==0.5.2' 'fla-core==0.5.2' >> "${UV_OVERRIDES}"
