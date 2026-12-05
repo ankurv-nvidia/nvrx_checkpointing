@@ -1206,7 +1206,7 @@ TEST_CASE("checkpoint scalars occupy eight typed bytes beside opaque blobs", "[d
     expected[32] = 1;
     expected[40] = static_cast<char>(0xff);
     CHECK(std::equal(bytes.begin(), bytes.end(), expected.begin()));
-    CHECK(std::filesystem::exists(output / "metadata.json"));
+    CHECK_FALSE(std::filesystem::exists(output / "metadata.json"));
 #ifdef PHOENIX_VENV_PYTHON
     auto const command
         = fmt::format("{} -c \"import pickle; from pathlib import Path; p=Path(r'{}'); m=pickle.load(open(p/'.metadata','rb')); "
@@ -1218,12 +1218,6 @@ TEST_CASE("checkpoint scalars occupy eight typed bytes beside opaque blobs", "[d
                       output.string());
     REQUIRE(std::system(command.c_str()) == 0);
 #endif
-    StateTree structured(tree.SessionId(), tree.Topo());
-    tree.CloneInto(structured);
-    structured.AddChild(StateNode::Handle::Root, "__nvrx_native_state_rank_0__").data
-        = StateNode::DynamicSizeBlob{.replicas = {Rank{0}}, .handle = 0, .storageSize = 0};
-    checkpoint::distcp::WriteMetadata(output, structured, {});
-    CHECK_FALSE(std::filesystem::exists(output / "metadata.json"));
     std::filesystem::remove_all(output);
 }
 
@@ -1360,7 +1354,6 @@ TEST_CASE("shared scalar values and growing local blobs survive saves", "[server
         }
         REQUIRE_NOTHROW(WaitForCkptFinalize(71, iteration));
         REQUIRE(std::filesystem::exists(checkpointDir / ".metadata"));
-        CHECK(std::filesystem::exists(checkpointDir / "metadata.json"));
 #ifdef PHOENIX_VENV_PYTHON
         auto const command = fmt::format(
             "{} -c \"import io,pickle,struct,torch; from pathlib import Path; p=Path(r'{}'); m=pickle.load(open(p/'.metadata','rb')); "

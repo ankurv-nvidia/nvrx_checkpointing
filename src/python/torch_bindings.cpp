@@ -890,7 +890,8 @@ static void RegisterTensorState(PyStateDictAccessor&                       scan,
                                 nb::handle                                 owner,
                                 std::unique_ptr<checkpoint::quant::Header> header)
 {
-    auto* node = name.contains('.') ? scan.RegisterStateByFQN(name, tensor) : scan.RegisterState(parent, name, tensor);
+    auto* node = parent == StateNode::Handle::Root && name.contains('.') ? scan.RegisterStateByFQN(name, tensor)
+                                                                         : scan.RegisterState(parent, name, tensor);
     if (node == nullptr) { return; }
     scan.AcquireTensorObjectRefForSnapshot(node->handle, nb::borrow<nb::object>(owner));
     if (header) { scan.RetainQuantHeader(std::move(header)); }

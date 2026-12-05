@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 import torch
 from megatron.core import mpu
 from megatron.core.dist_checkpointing import validation as checkpoint_validation
+from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
 from megatron.core.dist_checkpointing.state_dict_utils import save_preprocess
 from megatron.core.msc_utils import maybe_msc
 from megatron.core.rerun_state_machine import get_rerun_state_machine
@@ -152,7 +153,7 @@ def save_state_dict_checkpoint(  # noqa: PLR0913, PLR0917
                 with _checkpoint_span("nvrx.checkpoint.register_state_dict.serialize_common_state", snapshot_id):
                     buffer = io.BytesIO()
                     torch.save([common], buffer)
-                    captured[_DCP_COMMON_STATE_KEY] = memoryview(buffer.getvalue())
+                    captured[_DCP_COMMON_STATE_KEY] = buffer.getvalue()
         root.register_state_dict(captured)
     if writer.snapshot_id is None:
         root.finalize_registry()
@@ -165,6 +166,8 @@ def save_state_dict_checkpoint(  # noqa: PLR0913, PLR0917
         _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="native-ckpt-finalize")
     future = _executor.submit(checkpoint.wait_for_ckpt_finalize, root.session_id, snapshot_id)
     _pending = request = _PendingSave(future)
+    if ckpt_format == "torch_dist" and root.globalRank == 0:
+        request.add_finalize_fn(lambda: save_config(CheckpointingConfig("torch_dist"), str(checkpoint_dir)))
     if verify_integrity and root.globalRank == 0:
         request.add_finalize_fn(lambda: checkpoint_validation.save_integrity_manifest(checkpoint_dir))
     if async_save:
