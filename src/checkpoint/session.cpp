@@ -85,7 +85,7 @@ static void DebugOutputToFile(std::string_view fileName, std::function<void(std:
 {
     std::error_code ec;
     auto const      logDir = std::filesystem::absolute(checkpoint::config::GetConfigValue<checkpoint::config::LogFile>(), ec).parent_path();
-    if (!std::filesystem::is_directory(logDir, ec)) { return; }
+    if (!std::filesystem::is_regular_file(checkpoint::config::GetConfigValue<checkpoint::config::LogFile>(), ec)) { return; }
     auto const path    = logDir / fileName;
     auto const tmpPath = logDir / fmt::format("{}.tmp", fileName);
     try

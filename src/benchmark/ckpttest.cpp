@@ -223,12 +223,12 @@ TEST_CASE("shared-memory configuration parses sizes and automatic sentinels", "[
     CHECK_THROWS_AS(Integer<int8_t>::Parse("-129"), std::overflow_error);
 }
 
-TEST_CASE("out-of-process hosting is the default and a setting opts into in-process hosting", "[server][config][tier1]")
+TEST_CASE("in-process hosting is the default and a setting opts into out-of-process hosting", "[server][config][tier1]")
 {
     using Config           = checkpoint::config::ServerDisableInproc;
     constexpr auto envName = checkpoint::config::detail::EnvName<Config>();
     CHECK(std::string_view{envName.data()} == "NATIVE_CKPT_SERVER_DISABLE_INPROC");
-    CHECK(Config::Type::Parse(Config::Default));
+    CHECK_FALSE(Config::Type::Parse(Config::Default));
     CHECK(Config::Type::Parse("1"));
     CHECK_FALSE(Config::Type::Parse("0"));
 }
@@ -3169,6 +3169,7 @@ TEST_CASE("global registry delegation preserves the reply envelope and builds lo
     REQUIRE(delegated.wait_for(10s) == std::future_status::ready);
     CHECK_NOTHROW(delegated.get());
     CHECK(forwarded == body);
+    coordinator.close();
     CHECK(server.Stop());
     std::filesystem::remove_all(logDir);
 }
@@ -3218,6 +3219,22 @@ TEST_CASE("registries are not dumped without a server log directory", "[server][
     ActivateAndUploadRegistries(SingleRankTopo(0, 1), {SerializedSliceRegistry(SingleRankTopo(0, 1))});
     CHECK(server.Stop());
     CHECK_FALSE(std::filesystem::exists(logDir));
+}
+
+TEST_CASE("registries are not dumped when the daemon logs to the process stderr", "[server][tier2]")
+{
+    auto const workDir = CkptDir("registry_dumps_to_stderr");
+    std::filesystem::remove_all(workDir);
+    std::filesystem::create_directories(workDir);
+    auto const previousDir = std::filesystem::current_path();
+    std::filesystem::current_path(workDir);
+    TestServerProcess server;
+    StartTestServer(server, "-");
+    std::filesystem::current_path(previousDir);
+    ActivateAndUploadRegistries(SingleRankTopo(0, 1), {SerializedSliceRegistry(SingleRankTopo(0, 1))});
+    CHECK(server.Stop());
+    CHECK(std::filesystem::is_empty(workDir));
+    std::filesystem::remove_all(workDir);
 }
 
 TEST_CASE("checkpoint telemetry preserves the performance record schema", "[telemetry][tier1]")
@@ -3668,6 +3685,7 @@ TEST_CASE("daemon log lines reach their file before the process is killed", "[te
     REQUIRE(child >= 0);
     if (child == 0)
     {
+        ::setenv("NATIVE_CKPT_SERVER_LOG", logFile.c_str(), 1);    // NOLINT(concurrency-mt-unsafe)
         checkpoint::logging::Init();
         checkpoint::logging::Info("the last line before the kill");
         std::this_thread::sleep_for(std::chrono::milliseconds{500});
@@ -3772,6 +3790,7 @@ TEST_CASE("Logging writes stderr records to OpenTelemetry", "[telemetry][tier1]"
     ::setenv("NATIVE_CKPT_OTEL_FILE", outPath.c_str(), 1);    // NOLINT(concurrency-mt-unsafe)
     ::setenv("NATIVE_CKPT_OTEL_METRICS", "0", 1);             // NOLINT(concurrency-mt-unsafe)
     ::setenv("NATIVE_CKPT_OTEL_LOGS", "1", 1);                // NOLINT(concurrency-mt-unsafe)
+    ::setenv("NATIVE_CKPT_SERVER_LOG", "-", 1);               // NOLINT(concurrency-mt-unsafe)
     checkpoint::telemetry::Init();
     checkpoint::logging::Init();
 
@@ -3795,6 +3814,7 @@ TEST_CASE("Logging writes stderr records to OpenTelemetry", "[telemetry][tier1]"
     ::unsetenv("NATIVE_CKPT_OTEL_FILE");       // NOLINT(concurrency-mt-unsafe)
     ::unsetenv("NATIVE_CKPT_OTEL_METRICS");    // NOLINT(concurrency-mt-unsafe)
     ::unsetenv("NATIVE_CKPT_OTEL_LOGS");       // NOLINT(concurrency-mt-unsafe)
+    ::unsetenv("NATIVE_CKPT_SERVER_LOG");      // NOLINT(concurrency-mt-unsafe)
 
     REQUIRE(restoreResult >= 0);
     auto const stderrBytes = ReadFile(stderrPath);

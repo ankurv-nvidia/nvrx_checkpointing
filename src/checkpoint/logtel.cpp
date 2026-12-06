@@ -19,6 +19,7 @@
 
 #include <opentelemetry/common/key_value_iterable_view.h>
 #include <opentelemetry/context/context.h>
+#include <opentelemetry/context/runtime_context.h>
 #include <opentelemetry/exporters/otlp/otlp_file_client.h>
 #include <opentelemetry/exporters/otlp/otlp_file_exporter_factory.h>
 #include <opentelemetry/exporters/otlp/otlp_file_log_record_exporter_factory.h>
@@ -38,6 +39,7 @@
 #include <opentelemetry/sdk/trace/batch_span_processor_factory.h>
 #include <opentelemetry/sdk/trace/tracer_provider_factory.h>
 #include <opentelemetry/trace/provider.h>
+#include <opentelemetry/trace/trace_state.h>
 
 #include <expected>
 #include <mutex>
@@ -293,9 +295,7 @@ struct LogTelState
     };
 
     struct SaveStartState
-    {
-        boost::container::small_vector<SaveStart, 16> entries;
-    };
+    { boost::container::small_vector<SaveStart, 16> entries; };
 
     enum class ActiveSpanKind : uint8_t
     {
@@ -320,14 +320,13 @@ struct LogTelState
     };
 
     struct ActiveSpanState
-    {
-        boost::container::small_vector<ActiveSpan, 16> entries;
-    };
+    { boost::container::small_vector<ActiveSpan, 16> entries; };
 
-    std::mutex                      mutex;
-    checkpoint::telemetry::Id       lastId{};
-    std::once_flag                  poolOnce;
-    std::shared_ptr<spdlog::logger> logger;
+    std::mutex                                    mutex;
+    checkpoint::telemetry::Id                     lastId{};
+    std::shared_ptr<std::FILE>                    output;
+    std::shared_ptr<spdlog::details::thread_pool> threadPool;
+    std::shared_ptr<spdlog::logger>               logger;
 
     std::atomic<bool>                          enabled{false};
     std::shared_ptr<trace_sdk::TracerProvider> traceProvider;
@@ -407,6 +406,8 @@ namespace
 class LoggingSink final : public spdlog::sinks::sink
 {
     public:
+    explicit LoggingSink(std::shared_ptr<std::FILE> output) : _output(std::move(output)) {}
+
     void log(spdlog::details::log_msg const& msg) override
     {
         std::string_view payload{msg.payload.data(), msg.payload.size()};
@@ -448,7 +449,7 @@ class LoggingSink final : public spdlog::sinks::sink
             std::string      line;
             line.reserve(prefix.size() + payload.size() + 1);
             line.append(prefix).append(payload).push_back('\n');
-            static_cast<void>(std::fwrite(line.data(), sizeof(char), line.size(), stderr));
+            static_cast<void>(std::fwrite(line.data(), sizeof(char), line.size(), _output.get()));
         }
 
         LogTelState& state = LogTelState::Get();
@@ -471,15 +472,23 @@ class LoggingSink final : public spdlog::sinks::sink
     void flush() override
     {
         std::scoped_lock lock(_mutex);
-        static_cast<void>(std::fflush(stderr));
+        static_cast<void>(std::fflush(_output.get()));
     }
 
     void set_pattern(std::string const& /*pattern*/) override {}
     void set_formatter(std::unique_ptr<spdlog::formatter> /*formatter*/) override {}
 
     private:
-    std::mutex _mutex;
+    std::mutex                 _mutex;
+    std::shared_ptr<std::FILE> _output;
 };
+
+[[nodiscard]] std::FILE* LogOutput()
+{
+    LogTelState&     state = LogTelState::Get();
+    std::scoped_lock lock(state.mutex);
+    return state.output ? state.output.get() : stderr;
+}
 
 }    // namespace
 
@@ -491,13 +500,30 @@ void Init()
     std::scoped_lock lock(state.mutex);
     if (state.logger) { return; }
 
+    auto const file = checkpoint::config::GetConfigValue<checkpoint::config::LogFile>();
+    state.output    = std::shared_ptr<std::FILE>(stderr, [](std::FILE* /* stream */) {});
+    // "-" keeps the daemon's lines on the process's own stderr.
+    if (file != "-")
+    {
+        if (auto* const opened = std::fopen(file.c_str(), "ae"))
+        {
+            // Each line reaches the file at once, so a killed host keeps its daemon's last lines.
+            static_cast<void>(std::setvbuf(opened, nullptr, _IOLBF, 0));
+            state.output = std::shared_ptr<std::FILE>(opened, [](std::FILE* stream) { static_cast<void>(std::fclose(stream)); });
+        }
+        else
+        {
+            fmt::print(stderr, "[native_ckpt:svr][WARN] Cannot open daemon log {}; logging to stderr\n", file.string());
+        }
+    }
+
     static constexpr size_t QueueSize   = 8192;
     static constexpr size_t WorkerCount = 1;
-    std::call_once(state.poolOnce, [] { spdlog::init_thread_pool(QueueSize, WorkerCount); });
+    state.threadPool                    = std::make_shared<spdlog::details::thread_pool>(QueueSize, WorkerCount);
 
     // The redirected descriptor is shared with async-signal-safe crash logging.
     auto logger = std::make_shared<spdlog::async_logger>(
-        "native_ckpt", std::make_shared<LoggingSink>(), spdlog::thread_pool(), spdlog::async_overflow_policy::overrun_oldest);
+        "native_ckpt", std::make_shared<LoggingSink>(state.output), state.threadPool, spdlog::async_overflow_policy::overrun_oldest);
 
     std::string const         levelStr = checkpoint::config::GetConfigValue<checkpoint::config::LogLevel>();
     spdlog::level::level_enum level    = spdlog::level::from_str(levelStr);
@@ -517,14 +543,15 @@ void Flush()
 
 void Shutdown()
 {
-    LogTelState& state = LogTelState::Get();
+    LogTelState&                                  state = LogTelState::Get();
+    std::shared_ptr<spdlog::details::thread_pool> threadPool;
     {
         std::scoped_lock lock(state.mutex);
         if (!state.logger) { return; }
         state.logger->flush();
         state.logger.reset();
+        threadPool = std::move(state.threadPool);
     }
-    spdlog::shutdown();
 }
 
 void LogImpl(Level level, std::string_view message)
@@ -618,32 +645,43 @@ class FileAppender : public otlp::OtlpFileAppender
         _file.exceptions(std::ios::badbit | std::ios::failbit);
     }
 
+    // The exporter that calls this cannot pass an exception on, so a failed write drops its batch.
     void Export(std::string_view data, std::size_t /*record_count*/) override
+    try
     {
         std::scoped_lock lock(_mutex);
         if (!_file.is_open()) { return; }
         _file.write(data.data(), static_cast<std::streamsize>(data.size()));
         if (data.empty() || data[data.size() - 1] != '\n') { _file.put('\n'); }
         _file.flush();
+    } catch (std::exception const& error)
+    {
+        if (_warned.exchange(true)) { return; }
+        std::fputs("[native_ckpt:svr][WARN] Dropping telemetry the export file cannot take: ", stderr);
+        std::fputs(error.what(), stderr);
+        std::fputs("\n", stderr);
     }
 
     bool ForceFlush(std::chrono::microseconds /*timeout*/) noexcept override
+    try
     {
         std::scoped_lock lock(_mutex);
         if (_file.is_open()) { _file.flush(); }
         return true;
-    }
+    } catch (std::exception const&) { return false; }
 
     bool Shutdown(std::chrono::microseconds /*timeout*/) noexcept override
+    try
     {
         std::scoped_lock lock(_mutex);
         if (_file.is_open()) { _file.close(); }
         return true;
-    }
+    } catch (std::exception const&) { return false; }
 
     private:
-    std::mutex    _mutex;
-    std::ofstream _file;
+    std::mutex        _mutex;
+    std::ofstream     _file;
+    std::atomic<bool> _warned{false};
 };
 
 }    // namespace
@@ -687,6 +725,9 @@ void Init()
 
     checkpoint::config::OtelConfig const cfg;
     if (!cfg.enabled) { return; }
+    // A daemon's exit-time wind-down still traces, so these singletons must exist before its host registers that join.
+    static_cast<void>(opentelemetry::context::RuntimeContext::GetConstRuntimeContextStorage());
+    static_cast<void>(trace_api::TraceState::GetDefault());
 
     std::string const            service = cfg.service.empty() ? "nvrx-checkpoint-server" : cfg.service;
     otel_res::ResourceAttributes attrs{
@@ -850,7 +891,7 @@ void Emitter<event::ProcessMemory>::Emit(event::ProcessMemory const& fields)
 
 void Emitter<span::CkptSave::Begin>::Emit(span::CkptSave::Begin const& fields)
 {
-    fmt::print(stderr,
+    fmt::print(LogOutput(),
                "[native_ckpt:svr][{}][PERF] Rank={} Begin span={} started_at_ns={} snapshot={}\n",
                static_cast<uint32_t>(fields.id.sessionId),
                static_cast<uint32_t>(fields.id.rank),
@@ -873,7 +914,7 @@ void Emitter<span::CkptSave::End>::Emit(span::CkptSave::End const& fields)
     auto const writeSeconds = static_cast<double>(fields.d2hDuration.count()) / 1e6;    // NOLINT
     auto const bwMbps
         = writeSeconds == 0.0 ? 0.0 : static_cast<double>(fields.totalTensorBytes) / (1024.0 * 1024.0) / writeSeconds;    // NOLINT
-    fmt::print(stderr,
+    fmt::print(LogOutput(),
                "[native_ckpt:svr][{}][PERF] Rank={} Finished bw_mbps={:.2f} "
                "| Time(us):  wr_tnsr_us={} snapshot_us={} total_us={} "
                "| Count: num_tensors={} total_d2h={} "

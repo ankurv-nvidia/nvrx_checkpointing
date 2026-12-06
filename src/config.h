@@ -303,7 +303,7 @@ struct ServerAutoShutdownTimeoutSeconds
 struct ServerDisableInproc
 {
     static constexpr std::string_view Name    = "server.disable.inproc";
-    static constexpr std::string_view Default = "1";
+    static constexpr std::string_view Default = "0";
     using Type                                = types::OptIn;
 };
 
