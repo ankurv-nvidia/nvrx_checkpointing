@@ -282,7 +282,7 @@ try
         }
         fmt::print(stdout, "READY\n");
         std::error_code ec;
-        std::filesystem::remove(GetLogPath(), ec);
+        if (GetLogPath() != "-") { std::filesystem::remove(GetLogPath(), ec); }
         checkpoint::logging::Shutdown();
 
         return 0;
