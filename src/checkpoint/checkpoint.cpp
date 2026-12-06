@@ -30,11 +30,13 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 using namespace std::chrono_literals;
 namespace cipc = checkpoint::ipc;
@@ -152,8 +154,8 @@ struct CheckpointWriter
 
     struct QueueRegistry
     {
-        std::mutex                                            mu;
-        std::unordered_map<Rank, std::shared_ptr<QueueState>> states;
+        std::mutex                                                              mu;
+        std::map<std::pair<cipc::SessionId, Rank>, std::shared_ptr<QueueState>> states;
     };
 
     static QueueRegistry& Registry()
@@ -171,11 +173,12 @@ struct CheckpointWriter
         if (topo.ranksPerPeer == 0 || topo.peersPerNode == 0) { throw std::invalid_argument("peer topology must be nonzero"); }
         auto&            reg = Registry();
         std::unique_lock lock(reg.mu);
-        if (reg.states.contains(topo.rank)) { return; }
+        auto const       key = std::pair{registry.SessionId(), topo.rank};
+        if (reg.states.contains(key)) { return; }
         auto               state = std::make_shared<QueueState>();
         std::promise<void> readyPromise;
         state->ready = readyPromise.get_future().share();
-        reg.states.emplace(topo.rank, state);
+        reg.states.emplace(key, state);
         lock.unlock();
         int numa = -1;
 #ifdef PHOENIX_HAVE_CUDA
@@ -230,7 +233,7 @@ struct CheckpointWriter
         {
             auto&            reg = Registry();
             std::scoped_lock lock(reg.mu);
-            state = reg.states.at(root.Topo().rank);
+            state = reg.states.at({root.SessionId(), root.Topo().rank});
         }
         state->ready.get();    // rethrows if queue initialization failed
         return state;

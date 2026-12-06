@@ -11,6 +11,8 @@
 #include <fmt/ranges.h>
 
 #include <mutex>
+#include <unordered_set>
+#include <vector>
 
 namespace nb = nanobind;
 
@@ -885,13 +887,6 @@ static void RegisterShardedObject(PyStateDictAccessor& scan, nb::handle val)
         throw std::runtime_error(fmt::format(
             "ShardedObject '{}' has invalid dimensions; expected at most {} matching shape and offset axes", key, Tensor::MaxDims));
     }
-    StateNode::FixedSizeBlob blob;
-    blob.durableDtype = Tensor::DType::UInt8;
-    TensorShard shard{
-        .rank          = scan.GetRankTopo().rank,
-        .snapshotDtype = Tensor::DType::UInt8,
-        .device        = DeviceId("cpu"),
-    };
     for (size_t axis = 0; axis < shape.size(); ++axis)
     {
         auto const extent = nb::cast<int64_t>(shape[axis]);
@@ -900,23 +895,42 @@ static void RegisterShardedObject(PyStateDictAccessor& scan, nb::handle val)
         {
             throw std::runtime_error(fmt::format("ShardedObject '{}' has an invalid global shape or offset on axis {}", key, axis));
         }
-        blob.fulldim.push_back(static_cast<uint64_t>(extent));
-        shard.sharddim.push_back({.begin = static_cast<uint64_t>(start), .end = static_cast<uint64_t>(start + 1)});
     }
-    auto data         = ShardedObjectBlob(val);
-    shard.storageSize = data.size();
-    shard.handle      = reinterpret_cast<uint64_t>(data.data());
-    blob.AddShard(shard);
-    if (scan.RegisterStateByFQN(key, std::move(blob)) != nullptr) { scan.RetainBlobData(std::move(data)); }
+    auto                       data = ShardedObjectBlob(val);
+    StateNode::DynamicSizeBlob blob{
+        .replicas    = {scan.GetRankTopo().rank},
+        .handle      = reinterpret_cast<uint64_t>(data.data()),
+        .storageSize = data.size(),
+    };
+    auto const uniqueKey = nb::cast<std::string>(val.attr("unique_key"));
+    if (scan.RegisterStateByFQN(uniqueKey, std::move(blob)) != nullptr) { scan.RetainBlobData(std::move(data)); }
+}
+
+static bool CollectShardedTorchTensors(nb::list const& listObj, std::vector<nb::handle>& tensors, std::unordered_set<PyObject*>& ancestors)
+{
+    if (!ancestors.insert(listObj.ptr()).second) { throw std::runtime_error("Cyclic list in checkpoint state"); }
+    for (auto const& item : listObj)
+    {
+        if (IsMegatronShardedTensor(item)) { tensors.push_back(item); }
+        else if (nb::isinstance<nb::list>(item))
+        {
+            if (!CollectShardedTorchTensors(nb::cast<nb::list>(item), tensors, ancestors)) { return false; }
+        }
+        else
+        {
+            return false;
+        }
+    }
+    ancestors.erase(listObj.ptr());
+    return true;
 }
 
 bool TryRegisterTorchStateDictList(PyStateDictAccessor& scan, StateNode::Handle node, nb::str const& key, nb::list const& listObj)
 {
     if (listObj.empty()) { return false; }
-    for (auto const& item : listObj)
-    {
-        if (!IsMegatronShardedTensor(item)) { return false; }
-    }
+    std::vector<nb::handle>       tensors;
+    std::unordered_set<PyObject*> ancestors;
+    if (!CollectShardedTorchTensors(listObj, tensors, ancestors)) { return false; }
     auto const nameView = StrView(key);
     // Megatron's flattened-state-dict convention: when the state-dict key
     // already has dots (e.g. `decoder.layers.0.mixer.in_proj.weight`) it IS
@@ -926,7 +940,7 @@ bool TryRegisterTorchStateDictList(PyStateDictAccessor& scan, StateNode::Handle 
     // parent node id (mirrors `RegisterShardedTorchTensorFactory`).
     auto const parentPath = scan.GetNodeId(node);
     auto const fqn = (nameView.contains('.') || parentPath.empty()) ? std::string(nameView) : fmt::format("{}.{}", parentPath, nameView);
-    for (auto const& item : listObj)
+    for (auto const& item : tensors)
     {
         auto itemContainer = nb::cast<nb::dict>(item.attr("__dict__"));
         auto shtKey        = nb::cast<nb::str>(itemContainer["key"]);
@@ -944,7 +958,8 @@ bool TryRegisterTorchStateDictList(PyStateDictAccessor& scan, StateNode::Handle 
         }
         auto tensorName  = shtKey;
         auto tensorState = ShardedTensorState(scan.GetRankTopo(), tensorName, itemContainer);
-        RegisterTensorState(scan, node, StrView(tensorName), tensorState.meta, tensorState.owner, std::move(tensorState.header));
+        RegisterTensorState(
+            scan, StateNode::Handle::Root, StrView(tensorName), tensorState.meta, tensorState.owner, std::move(tensorState.header));
     }
     return true;
 }
@@ -964,14 +979,16 @@ bool TryRegisterTorchStateDict(PyStateDictAccessor& scan, StateNode::Handle node
     }
     if (IsMegatronShardedTensor(val))
     {
-        auto tensorName  = key;
+        auto tensorName  = nb::cast<nb::str>(val.attr("key"));
         auto tensorState = ShardedTensorState(scan.GetRankTopo(), tensorName, nb::cast<nb::dict>(val.attr("__dict__")));
-        RegisterTensorState(scan, node, StrView(tensorName), tensorState.meta, tensorState.owner, std::move(tensorState.header));
+        RegisterTensorState(
+            scan, StateNode::Handle::Root, StrView(tensorName), tensorState.meta, tensorState.owner, std::move(tensorState.header));
         return true;
     }
     if (IsMegatronShardedTensorFactory(val))
     {
-        RegisterShardedTorchTensorFactory(scan, node, key, val);
+        auto const factoryKey = nb::cast<nb::str>(val.attr("key"));
+        RegisterShardedTorchTensorFactory(scan, StateNode::Handle::Root, factoryKey, val);
         return true;
     }
     if (IsMegatronShardedObject(val))

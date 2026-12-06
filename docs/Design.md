@@ -220,13 +220,10 @@ block-beta
 
 </details>
 
-**A native clone on library threads, the rest in the background.** The client library keeps a native clone of the state dict on its own threads. The first registration copies the scalars and blobs into native memory and records each tensor by device pointer, creating no Python objects, and each async save syncs the clone with the state dict in the background. Apart from passing the snapshot gates, which normally open at once, and a short callback at [gate 8.1](#stages), the main thread does no checkpoint work. Library threads also copy the tensors device-to-host (D2H) into the daemon's shared memory, the daemons plan once per session and make the shards durable, and the coordinator daemon writes the checkpoint metadata file.
-
-PyTorch DCP also writes the metadata file in the background, but by default copies the state dict to host memory on the calling thread. nvrx-python overlaps only the shard writes with training: its main thread builds the global plan over NCCL and, on every save, syncs the scalars and blobs, waits for the D2H copy, and on rank 0 gathers every rank's results and writes the metadata file while the other ranks wait.
-
-**The daemons' own network plane.** The daemons communicate asynchronously over TCP on the host. No checkpoint step uses the training process group, so ranks never enter a checkpoint collective, although the daemons share the host's CPU, memory bandwidth, PCIe and storage with training. On the save path only metadata crosses this network: registries and the global plan once per session, then each rank's status and blob sizes, from which the coordinator computes the metadata file's offsets and one verdict.
-
-**Future work the design enables.** Fully asynchronous tensor capture removes the next optimizer step's wait for the D2H copy. Continuous in-memory checkpoints persist only some of the snapshots that finalize in daemon memory, so a rollback loses less work. Because out-of-proc daemons outlive the training processes, a restarted job can load from daemon memory instead of disk.
+Key Highlights
+- Clone the state-dictionary on python thread, the rest in the background.
+- Scalars and blobs snapshotted synchronously. The rest is snapshotted asynchrously.
+- The daemon has its own network plane that they exchange messages over asynchronously over TCP 
 
 # API Surface
 

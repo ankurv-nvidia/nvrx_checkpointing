@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-# ruff: noqa: ANN401, ARG001, ARG005, C901, FBT003, INP001, PLR0913, PLR0915, PLR0917, S101, S102
+# ruff: noqa: ANN401, ARG001, ARG005, C901, FBT003, INP001, PLR0913, PLR0915, PLR0917, S101
 
 from __future__ import annotations
 
@@ -7,12 +7,12 @@ import argparse
 import ast
 import importlib.util
 import sys
-from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
+import torch.distributed as dist
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -72,49 +72,6 @@ def test_optional_provider_args_are_composable(monkeypatch: pytest.MonkeyPatch) 
     assert provider.selected_provider(["--ckpt-provider", "native"]) == "native"
 
 
-def test_save_checkpoint_captures_entry_time_before_implementation() -> None:
-    tree = ast.parse((REPO_ROOT / "megatron/save.py").read_text())
-    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "save_checkpoint"]
-    events = []
-    memory_checks = []
-
-    @contextmanager
-    def checkpoint_span(name: str, iteration: int) -> Any:
-        del iteration
-        events.append(("begin", name))
-        yield
-        events.append(("end", name))
-
-    def save_impl(*args: Any, **kwargs: Any) -> None:
-        del kwargs
-        events.append(("impl", args[1]))
-
-    @contextmanager
-    def cuda_memory(_span: object) -> Any:
-        memory_checks.append(True)
-        yield
-
-    namespace = {
-        "_checkpoint_span": checkpoint_span,
-        "assert_cuda_memory_unchanged": cuda_memory,
-        "_save_checkpoint_impl": save_impl,
-        "SaveCheckpointArgs": SimpleNamespace,
-        "diagnose_checkpoint_server_failure": lambda _error: None,
-        "print_rank_0": lambda _message: None,
-        "time": SimpleNamespace(time_ns=lambda: 123),
-    }
-    exec(compile(ast.Module(body=functions, type_ignores=[]), "save.py", "exec"), namespace)
-
-    namespace["save_checkpoint"](SimpleNamespace(iteration=125))
-
-    assert events == [
-        ("begin", "nvrx.checkpoint.save"),
-        ("impl", 123),
-        ("end", "nvrx.checkpoint.save"),
-    ]
-    assert memory_checks == [True]
-
-
 def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, SimpleNamespace]:
     calls = SimpleNamespace(
         init=[],
@@ -150,16 +107,6 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
 
     fake_save.save_checkpoint = native_save_checkpoint
 
-    class Root:
-        def finalize_registry(self) -> None:
-            calls.async_completions_at_finalize.append(calls.async_completions_waited)
-            calls.registry_finalized += 1
-
-        def wait_for_async_completion(self) -> None:
-            calls.async_completions_waited += 1
-
-    root = Root()
-
     def nested_values(value: Any) -> Any:
         for child in value.values() if isinstance(value, dict) else value:
             if isinstance(child, (dict, list)):
@@ -172,12 +119,6 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
             self.key = key
             self.replica_id = replica_id
 
-    def register_state_dict(state: dict[str, Any], iteration: int) -> Root:
-        calls.native_loads.append((state, iteration))
-        calls.registered_replica_ids.append([value.replica_id for value in nested_values(state) if isinstance(value, ShardedTensor)])
-        return root
-
-    fake_save.register_state_dict = register_state_dict
     fake_save._wrap_load_checkpoint = lambda fn: fn  # noqa: SLF001
 
     fake_save.init_persistent_async_worker = lambda *args: calls.init.append(args)
@@ -272,8 +213,10 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
     training_module.load_checkpoint = reference_load_checkpoint
     training_module.save_checkpoint = reference_save
     training_module.train = train
-    training_args = SimpleNamespace(fp4_param_gather=False, fp8=False, fp8_param_gather=False)
+    training_args = SimpleNamespace(fp4_param_gather=False, fp8=False, fp8_param_gather=False, save="/checkpoints")
     training_module.get_args = lambda: training_args
+    global_vars = ModuleType("megatron.training.global_vars")
+    global_vars.get_args = lambda: training_args
 
     def collect() -> None:
         calls.gc_collect += 1
@@ -306,6 +249,7 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
         "megatron.training.initialize": initialize_module,
         "megatron.training.inprocess_restart": restart_module,
         "megatron.training.training": training_module,
+        "megatron.training.global_vars": global_vars,
     }
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -319,6 +263,7 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
     integration = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, integration)
     spec.loader.exec_module(integration)
+
     integration.install()
 
     calls.dist_checkpointing = dist_checkpointing
@@ -385,6 +330,21 @@ def test_training_save_forwards_constructed_groups(monkeypatch: pytest.MonkeyPat
         "cp_group": "cp",
         "rng_state_key_prefix": "grid.",
     }
+
+
+def test_save_wrapper_delegates_setup_to_the_native_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, calls = _load_integration(monkeypatch)
+
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("the launch wrapper delegates peer and writer setup")
+
+    for name in ("is_initialized", "broadcast_object_list", "all_gather_object"):
+        monkeypatch.setattr(dist, name, forbidden)
+    calls.training_module.save_checkpoint(1, "model", None, None, 0)
+    calls.args.save = "/another-step"
+    calls.training_module.save_checkpoint(2, "model", None, None, 0)
+
+    assert [kwargs for _, kwargs in calls.native_saves] == [{}, {}]
 
 
 def test_train_does_not_register_state_without_a_load(monkeypatch: pytest.MonkeyPatch) -> None:

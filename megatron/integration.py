@@ -1,14 +1,7 @@
 # ruff: noqa: ANN401, PLC0415
 # Copyright (c) 2022-2023, NVIDIA CORPORATION.  All rights reserved.
 
-"""Minimal runtime integration for an unmodified Megatron-LM checkout.
-
-The native provider owns checkpoint saves, its rank-local durability queue,
-loads that do not require NVIDIA Resiliency Extension, and shared-memory
-registration. Provider selection is intentionally kept out of
-this module: callers that compare native with another provider can opt in to
-:mod:`nvrx_checkpointing.megatron.provider` before installing this module.
-"""
+"""Install native checkpointing into Megatron entrypoints."""
 
 from __future__ import annotations
 
@@ -40,10 +33,10 @@ def _read_metadata_uncached(strategy: Any) -> None:
         strategy = getattr(strategy, "base_strategy", None)
 
 
-def _install_load_registration() -> None:
-    """Coordinate native registration around Megatron's checkpoint load."""
-    from megatron.core import dist_checkpointing  # type: ignore[import-not-found]
-    from megatron.training import training as training_module  # type: ignore[import-not-found]
+def _install_load_wrapper() -> None:
+    """Preserve quantized load templates and disable cached checkpoint metadata."""
+    from megatron.core import dist_checkpointing
+    from megatron.training import training as training_module
 
     if getattr(dist_checkpointing, _NATIVE_LOAD_MARKER, False):
         return
@@ -64,8 +57,8 @@ def _install_load_registration() -> None:
 
 def _install_async_queue_bindings() -> None:
     """Bind Megatron's training-loop callbacks to native's rank-local queue."""
-    from megatron.training import initialize as initialize_module  # type: ignore[import-not-found]
-    from megatron.training import training as training_module  # type: ignore[import-not-found]
+    from megatron.training import initialize as initialize_module
+    from megatron.training import training as training_module
 
     if getattr(training_module, _NATIVE_ASYNC_MARKER, False):
         return
@@ -80,7 +73,7 @@ def _install_async_queue_bindings() -> None:
 
 def _install_save_timer_wrapper() -> None:
     """Disable Megatron's post-save collection for native checkpoint saves."""
-    from megatron.training import training as training_module  # type: ignore[import-not-found]
+    from megatron.training import training as training_module
 
     if getattr(training_module, _NATIVE_SAVE_TIME_MARKER, False):
         return
@@ -102,7 +95,7 @@ def _install_save_timer_wrapper() -> None:
 
 def _install_save_wrapper() -> None:
     """Route Megatron's public training save binding to the native writer."""
-    from megatron.training import training as training_module  # type: ignore[import-not-found]
+    from megatron.training import training as training_module
 
     if getattr(training_module, _NATIVE_SAVE_MARKER, False):
         return
@@ -143,7 +136,7 @@ def _install_save_wrapper() -> None:
 def install() -> None:
     """Install native checkpointing into the current Megatron process."""
     _install_async_queue_bindings()
-    _install_load_registration()
+    _install_load_wrapper()
     _install_save_wrapper()
     _install_save_timer_wrapper()
 
