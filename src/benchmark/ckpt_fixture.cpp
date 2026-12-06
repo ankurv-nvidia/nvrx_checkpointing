@@ -421,6 +421,7 @@ static void RoundTripCallback(void*                        cbData,
 void SaveCheckpointAndValidate(StateTree& tree, std::filesystem::path const& ckptDir)
 {
     SaveCheckpointOnly(tree, ckptDir);
+    for (uint32_t i = 1; i <= NumSnapshots; i++) { WaitForCkptFinalize(static_cast<uint32_t>(tree.SessionId()), i); }
     auto rank = tree.Topo().rank;
     QueryServerSessions(&RoundTripCallback, &rank);
 }

@@ -267,7 +267,6 @@ void Server::InitializeShm_(RankTopology const& topo, Rank rank, uint64_t snapsh
                     std::fill(region.begin() + static_cast<std::ptrdiff_t>(msgQueue.HeaderSize()), region.end(), char{});
                 }
                 INFO("[{}] Checkpoint server started QueueSize={} Waiting for messages...", *this, queueSize);
-                std::fflush(stderr);
                 {
                     std::scoped_lock lock1(_mutex);
                     if (_stopRequested) { throw std::runtime_error("Checkpoint service is stopping"); }
@@ -396,7 +395,6 @@ void Server::Stop()
                     }
                 }
             }
-            std::fflush(stderr);
         }
         for (auto const& msgQueue : _msgQueue)
         {
