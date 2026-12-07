@@ -31,6 +31,9 @@ def _round_up(value: int, alignment: int) -> int:
 
 
 class _QuantizedTensor(torch.Tensor):
+    def is_pinned(self) -> bool:
+        return False
+
     @classmethod
     def __torch_dispatch__(cls, func, types, args=(), kwargs=None):  # noqa: ANN001, ANN206
         msg = f"{cls.__name__} does not support {func}"
@@ -116,7 +119,7 @@ def workload(session_id: int, snapshot_id: int, rank: int, world_size: int) -> N
         axis_fragmentations=None,
     )
     state_dict["sharded_tensor_1"] = nvrx_checkpointing.megatron.mapping.ShardedTensor(
-        key="sharded_tensor",
+        key="sharded_tensor_1",
         data=torch.arange(16.0, 24.0, dtype=torch.float16, device=device).reshape(2, 4),
         dtype=torch.float16,
         local_shape=(2, 4),
@@ -168,7 +171,7 @@ def workload(session_id: int, snapshot_id: int, rank: int, world_size: int) -> N
 
     state_dict["shtenfac2"] = {
         "k1": nvrx_checkpointing.megatron.mapping.ShardedTensorFactory(
-            key="k1",
+            key="shtenfac2.k1",
             data=factory_tensors["shtenfac2.int32"],
             build_fn=lambda *_args: [
                 nvrx_checkpointing.megatron.mapping.ShardedTensor(

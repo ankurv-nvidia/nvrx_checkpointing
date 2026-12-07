@@ -85,7 +85,7 @@ static void DebugOutputToFile(std::string_view fileName, std::function<void(std:
 {
     std::error_code ec;
     auto const      logDir = std::filesystem::absolute(checkpoint::config::GetConfigValue<checkpoint::config::LogFile>(), ec).parent_path();
-    if (!std::filesystem::is_directory(logDir, ec)) { return; }
+    if (!std::filesystem::is_regular_file(checkpoint::config::GetConfigValue<checkpoint::config::LogFile>(), ec)) { return; }
     auto const path    = logDir / fileName;
     auto const tmpPath = logDir / fmt::format("{}.tmp", fileName);
     try
@@ -695,6 +695,7 @@ static void FailPlanning(Session& session, std::string failure)
     session.asyncTasks.emplace_back(std::async(
         std::launch::async, [&session, message, coordinatorSvcRefIn = std::move(session.sessionState.coordinatorSvcRef)] mutable {
             // The reference ends with the task, not with the future that keeps the task's captures.
+            auto const         selfSvcRef        = SvcRef::AcquireInProc();
             auto const         coordinatorSvcRef = std::move(coordinatorSvcRefIn);
             std::ostringstream result;
             serdes::WriteBlobWithSize<uint32_t>(result, message);

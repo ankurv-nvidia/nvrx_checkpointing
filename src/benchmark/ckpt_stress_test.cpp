@@ -25,6 +25,7 @@
 #include "config.h"
 #include "messages.h"
 #include "server.h"
+#include "svcref.h"
 
 #include <algorithm>
 #include <boost/asio/co_spawn.hpp>
@@ -53,6 +54,7 @@
 #include <exception>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -474,11 +476,13 @@ try
                ReadSysctl("/proc/sys/net/ipv4/tcp_abort_on_overflow"));
     fmt::print("ramp             : {}\n\n", fmt::join(levels, ", "));
 
+    std::shared_ptr<SvcRef::LocalProcCli> serverReference;
     if (!external)
     {
         CleanStaleShm();
         fmt::print("Starting in-process checkpoint web service on port {}...\n", cfg.port);
         RunServer(0);
+        serverReference = SvcRef::CliAcquireLocalProc(0);
     }
 
     // Client io_context + worker pool.
@@ -638,6 +642,7 @@ try
 
     if (!external)
     {
+        serverReference.reset();
         // The in-process server's teardown can wedge on joining its shm queue
         // reader threads. The measurement is already reported, so attempt a
         // graceful stop (which unlinks the shm) but never let it hang the tool:

@@ -29,6 +29,7 @@
 #include <boost/iostreams/filter/gzip.hpp>
 #include <boost/iostreams/filter/zlib.hpp>
 #include <boost/iostreams/filtering_stream.hpp>
+#include <boost/process.hpp>
 
 #include <fmt/format.h>
 
@@ -87,6 +88,7 @@ static std::filesystem::path GRegistryPath;    // NOLINT(cppcoreguidelines-avoid
 SUPPRESS_WARNINGS_END
 
 static constexpr char const* ShmTestServerArg = "--shmem-test-server";
+static constexpr char const* ShmTestWriterArg = "--shmem-test-writer";
 
 static std::filesystem::path const& TestRegistryPath()
 { return GRegistryPath; }
@@ -190,6 +192,8 @@ class TestServerProcess
         return waitResult >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS;
     }
 
+    void ReleaseReference() { _reference.reset(); }
+
     private:
     pid_t                                 _pid = -1;
     std::shared_ptr<SvcRef::LocalProcCli> _reference;
@@ -223,12 +227,12 @@ TEST_CASE("shared-memory configuration parses sizes and automatic sentinels", "[
     CHECK_THROWS_AS(Integer<int8_t>::Parse("-129"), std::overflow_error);
 }
 
-TEST_CASE("out-of-process hosting is the default and a setting opts into in-process hosting", "[server][config][tier1]")
+TEST_CASE("in-process hosting is the default and a setting opts into out-of-process hosting", "[server][config][tier1]")
 {
     using Config           = checkpoint::config::ServerDisableInproc;
     constexpr auto envName = checkpoint::config::detail::EnvName<Config>();
     CHECK(std::string_view{envName.data()} == "NATIVE_CKPT_SERVER_DISABLE_INPROC");
-    CHECK(Config::Type::Parse(Config::Default));
+    CHECK_FALSE(Config::Type::Parse(Config::Default));
     CHECK(Config::Type::Parse("1"));
     CHECK_FALSE(Config::Type::Parse("0"));
 }
@@ -1680,6 +1684,7 @@ TEST_CASE("selected snapshot registries capture inline scalars during saves", "[
         {
             static_cast<Primitives64Bit&>(captured) = Primitives64Bit(int64_t{iteration});
             SaveCheckpoint(*selected, checkpoint::ipc::SnapshotId{iteration}, logDir / std::to_string(iteration));
+            WaitForCkptFinalize(TestSessionId, iteration);
             struct Expected
             {
                 checkpoint::ipc::SnapshotId snapshot;
@@ -2209,15 +2214,19 @@ static void ActivateTestSnapshot(checkpoint::ipc::MsgQueue&   queue,
     auto const snapshotSize = incoming->GetTotalPayloadSizeInBytes();
     StateSerDes::Write(activation, *incoming, StateNode::Handle::Root);
     auto const payload = activation.str();
-    queue.Push({checkpoint::ipc::Message::ActivateSnapshot{
-                   .sessionId    = checkpoint::ipc::SessionId::Default,
-                   .snapshotId   = snapshotId,
-                   .globalRank   = rank,
-                   .snapshotSize = snapshotSize,
-                   .messageSize  = static_cast<uint32_t>(payload.size()),
-               }},
-               payload.data(),
-               payload.size());
+
+    checkpoint::ipc::Message::ActivateSnapshot const header{
+        .sessionId    = checkpoint::ipc::SessionId::Default,
+        .snapshotId   = snapshotId,
+        .globalRank   = rank,
+        .snapshotSize = snapshotSize,
+        .messageSize  = static_cast<uint32_t>(payload.size()),
+    };
+    std::ostringstream body;
+    serdes::WriteTrivial(body, header);
+    body.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    REQUIRE(PostToTestServer(fmt::format("/api/activate-snapshot/{}/{}/{}", header.sessionId, rank, snapshotId), body.str())
+            == boost::beast::http::status::ok);
 }
 
 static std::string WaitForFinalizeFailure(TestServerProcess& server)
@@ -2302,6 +2311,59 @@ static std::future<void> ServePeerRequests(boost::asio::io_context&        ioc,
         }
         throw std::runtime_error("peer mock received too many requests");
     });
+}
+
+TEST_CASE("snapshot references retain queued data past client release and abandoned reservations", "[server][svcref][shmem][tier1]")
+{
+    using namespace std::chrono_literals;
+    auto const logDir = CkptDir("svcref_queue_drain");
+    std::filesystem::remove_all(logDir);
+    std::filesystem::create_directories(logDir);
+    TestServerProcess server;
+    auto const*       configuredQueues = ::getenv("NATIVE_CKPT_SHM_RING_BUFFER_NUM_QUEUES");    // NOLINT(concurrency-mt-unsafe)
+    std::string const previousQueues   = configuredQueues != nullptr ? configuredQueues : "";
+    ::setenv("NATIVE_CKPT_SHM_RING_BUFFER_NUM_QUEUES", "2", 1);    // NOLINT(concurrency-mt-unsafe)
+    StartTestServer(server, logDir / "server.log", true);
+    if (configuredQueues != nullptr)
+    {
+        ::setenv("NATIVE_CKPT_SHM_RING_BUFFER_NUM_QUEUES", previousQueues.c_str(), 1);    // NOLINT(concurrency-mt-unsafe)
+    }
+    else
+    {
+        ::unsetenv("NATIVE_CKPT_SHM_RING_BUFFER_NUM_QUEUES");    // NOLINT(concurrency-mt-unsafe)
+    }
+    auto const topology = SingleRankTopo(0, 2);
+    auto       second   = topology;
+    second.rank         = Rank{1};
+    ActivateAndUploadRegistries(topology, {SerializedSliceRegistry(topology), SerializedSliceRegistry(second)});
+    REQUIRE(RequestTestQueue(Rank{0}, uint64_t{16}, int32_t{-1}) == boost::beast::http::status::ok);
+    REQUIRE(RequestTestQueue(Rank{1}, uint64_t{16}, int32_t{-1}) == boost::beast::http::status::ok);
+    auto const                 checkpointDir = logDir / "iteration40";
+    std::array<float, 4> const values{1.0f, 2.0f, 3.0f, 4.0f};
+    {
+        using namespace checkpoint::ipc;
+        std::array<MsgQueue, 2> queues{MsgQueue::Open(Message::RequestChannelName(0, 0)),
+                                       MsgQueue::Open(Message::RequestChannelName(0, 1))};
+        for (uint32_t rank = 0; rank < queues.size(); ++rank) { ActivateTestSnapshot(queues[rank], checkpointDir, Rank{rank}); }
+    }
+    server.ReleaseReference();
+    std::this_thread::sleep_for(1200ms);
+    REQUIRE(TryConnectToCheckpointService(LocalSvrPeer, 0));
+    boost::asio::io_context context;
+    boost::process::process writer(context, std::filesystem::read_symlink("/proc/self/exe").string(), {ShmTestWriterArg});
+    REQUIRE(writer.wait() == EXIT_SUCCESS);
+    CHECK(server.WaitForExit());
+    CHECK(std::filesystem::is_regular_file(checkpointDir / ".metadata"));
+    Tensor::Dim shape;
+    shape.push_back(values.size());
+    for (uint32_t rank = 0; rank < 2; ++rank)
+    {
+        auto const saved = ReadWholeFile(checkpointDir / fmt::format("__{}_0.distcp", rank));
+        REQUIRE(saved.size() == checkpoint::distcp::ComputeShardArchiveSize(Tensor::DType::Float32, shape, sizeof(values)));
+        std::string_view const expected(reinterpret_cast<char const*>(values.data()), sizeof(values));
+        CHECK(std::search(saved.begin(), saved.end(), expected.begin(), expected.end()) != saved.end());
+    }
+    std::filesystem::remove_all(logDir);
 }
 
 TEST_CASE("incomplete tensor data reaches the finalize caller", "[server][finalize][tier2]")
@@ -3009,6 +3071,8 @@ TEST_CASE("registry completion publishes plans before snapshot data arrives", "[
             if (!peerFirst)
             {
                 CHECK(plan.wait_for(200ms) == std::future_status::timeout);
+                server.ReleaseReference();
+                CHECK(plan.wait_for(1200ms) == std::future_status::timeout);
                 CHECK(postPeer() == boost::beast::http::status::ok);
             }
             auto const status = plan.wait_for(10s);
@@ -3169,6 +3233,7 @@ TEST_CASE("global registry delegation preserves the reply envelope and builds lo
     REQUIRE(delegated.wait_for(10s) == std::future_status::ready);
     CHECK_NOTHROW(delegated.get());
     CHECK(forwarded == body);
+    coordinator.close();
     CHECK(server.Stop());
     std::filesystem::remove_all(logDir);
 }
@@ -3218,6 +3283,22 @@ TEST_CASE("registries are not dumped without a server log directory", "[server][
     ActivateAndUploadRegistries(SingleRankTopo(0, 1), {SerializedSliceRegistry(SingleRankTopo(0, 1))});
     CHECK(server.Stop());
     CHECK_FALSE(std::filesystem::exists(logDir));
+}
+
+TEST_CASE("registries are not dumped when the daemon logs to the process stderr", "[server][tier2]")
+{
+    auto const workDir = CkptDir("registry_dumps_to_stderr");
+    std::filesystem::remove_all(workDir);
+    std::filesystem::create_directories(workDir);
+    auto const previousDir = std::filesystem::current_path();
+    std::filesystem::current_path(workDir);
+    TestServerProcess server;
+    StartTestServer(server, "-");
+    std::filesystem::current_path(previousDir);
+    ActivateAndUploadRegistries(SingleRankTopo(0, 1), {SerializedSliceRegistry(SingleRankTopo(0, 1))});
+    CHECK(server.Stop());
+    CHECK(std::filesystem::is_empty(workDir));
+    std::filesystem::remove_all(workDir);
 }
 
 TEST_CASE("checkpoint telemetry preserves the performance record schema", "[telemetry][tier1]")
@@ -3658,6 +3739,78 @@ TEST_CASE("OpenTelemetry exports checkpoint spans and opt-in metrics", "[telemet
     std::filesystem::remove_all(outDir);
 }
 
+TEST_CASE("daemon log lines reach their file before the process is killed", "[telemetry][tier1]")
+{
+    auto const outDir = CkptDir("log_killed_host");
+    std::filesystem::remove_all(outDir);
+    std::filesystem::create_directories(outDir);
+    auto const  logFile = outDir / "daemon.log";
+    pid_t const child   = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0)
+    {
+        ::setenv("NATIVE_CKPT_SERVER_LOG", logFile.c_str(), 1);    // NOLINT(concurrency-mt-unsafe)
+        checkpoint::logging::Init();
+        checkpoint::logging::Info("the last line before the kill");
+        std::this_thread::sleep_for(std::chrono::milliseconds{500});
+        ::raise(SIGKILL);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(child, &status, 0) == child);
+    CHECK(WIFSIGNALED(status));
+    auto const contents = ReadWholeFile(logFile);
+    CHECK(std::string_view{contents.data(), contents.size()}.contains("the last line before the kill"));
+    std::filesystem::remove_all(outDir);
+}
+
+TEST_CASE("telemetry its file cannot take is dropped without ending the process", "[telemetry][tier1]")
+{
+    auto const outDir  = CkptDir("otel_full_file");
+    auto const logFile = outDir / "daemon.log";
+    std::filesystem::remove_all(outDir);
+    std::filesystem::create_directories(outDir);
+    pid_t const child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0)
+    {
+        ::unsetenv("OTEL_EXPORTER_OTLP_ENDPOINT");                 // NOLINT(concurrency-mt-unsafe)
+        ::setenv("NATIVE_CKPT_OTEL_FILE", "/dev/full", 1);         // NOLINT(concurrency-mt-unsafe)
+        ::setenv("NATIVE_CKPT_OTEL_METRICS", "0", 1);              // NOLINT(concurrency-mt-unsafe)
+        ::setenv("NATIVE_CKPT_OTEL_LOGS", "0", 1);                 // NOLINT(concurrency-mt-unsafe)
+        ::setenv("NATIVE_CKPT_SERVER_LOG", logFile.c_str(), 1);    // NOLINT(concurrency-mt-unsafe)
+        checkpoint::logging::Init();
+        checkpoint::telemetry::Init();
+        auto const id = checkpoint::telemetry::Id{
+            .sessionId  = checkpoint::ipc::SessionId{3},
+            .rank       = Rank{0},
+            .snapshotId = checkpoint::ipc::SnapshotId{2},
+        };
+        PERF() << checkpoint::telemetry::span::SvrDurable::Begin{.id = id, .startedAt = std::chrono::system_clock::now()};
+        PERF() << checkpoint::telemetry::span::SvrDurable::End{.id = id};
+        checkpoint::telemetry::Shutdown();
+        checkpoint::logging::Shutdown();
+        std::_Exit(EXIT_SUCCESS);
+    }
+    int  status = 0;
+    bool exited = false;
+    for (int attempt = 0; attempt < 200 && !exited; ++attempt)
+    {
+        exited = ::waitpid(child, &status, WNOHANG) == child;
+        if (!exited) { std::this_thread::sleep_for(std::chrono::milliseconds{50}); }
+    }
+    if (!exited)
+    {
+        ::kill(child, SIGKILL);
+        ::waitpid(child, &status, 0);
+    }
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == EXIT_SUCCESS);
+    auto const contents = ReadWholeFile(logFile);
+    CHECK(std::string_view{contents.data(), contents.size()}.contains("Dropping telemetry the export file cannot take"));
+    std::filesystem::remove_all(outDir);
+}
+
 TEST_CASE("Process memory samples export through OpenTelemetry", "[telemetry][memory][tier1]")
 {
     auto const outDir   = CkptDir("otel_process_memory");
@@ -3711,6 +3864,7 @@ TEST_CASE("Logging writes stderr records to OpenTelemetry", "[telemetry][tier1]"
     ::setenv("NATIVE_CKPT_OTEL_FILE", outPath.c_str(), 1);    // NOLINT(concurrency-mt-unsafe)
     ::setenv("NATIVE_CKPT_OTEL_METRICS", "0", 1);             // NOLINT(concurrency-mt-unsafe)
     ::setenv("NATIVE_CKPT_OTEL_LOGS", "1", 1);                // NOLINT(concurrency-mt-unsafe)
+    ::setenv("NATIVE_CKPT_SERVER_LOG", "-", 1);               // NOLINT(concurrency-mt-unsafe)
     checkpoint::telemetry::Init();
     checkpoint::logging::Init();
 
@@ -3734,6 +3888,7 @@ TEST_CASE("Logging writes stderr records to OpenTelemetry", "[telemetry][tier1]"
     ::unsetenv("NATIVE_CKPT_OTEL_FILE");       // NOLINT(concurrency-mt-unsafe)
     ::unsetenv("NATIVE_CKPT_OTEL_METRICS");    // NOLINT(concurrency-mt-unsafe)
     ::unsetenv("NATIVE_CKPT_OTEL_LOGS");       // NOLINT(concurrency-mt-unsafe)
+    ::unsetenv("NATIVE_CKPT_SERVER_LOG");      // NOLINT(concurrency-mt-unsafe)
 
     REQUIRE(restoreResult >= 0);
     auto const stderrBytes = ReadFile(stderrPath);
@@ -4467,10 +4622,12 @@ TEST_CASE("save_then_round_trip_validate", "[round-trip]")
         // pre-checks above already SKIP the known "this sandbox can't run
         // it" cases. Anything past that point is a regression worth seeing.
         if (!tasks.empty()) { JoinClientThreads(ctx, tasks); }
+        ctx.localRegistries.clear();
         if (serverRunning) { WaitForAllServersToSpinDown(); }
         throw;
     }
     if (!tasks.empty()) { JoinClientThreads(ctx, tasks); }
+    ctx.localRegistries.clear();
     if (serverRunning) { WaitForAllServersToSpinDown(); }
 }
 
@@ -4484,7 +4641,35 @@ int main(int argc, char* argv[])
         return EXIT_SUCCESS;
     }
     if (argc >= 2 && std::string_view{argv[1]} == SvcRefChildArg) { return RunSvcRefChild(argc, argv); }
+    if (argc == 2 && std::string_view{argv[1]} == ShmTestWriterArg)
+    {
+        try
+        {
+            using namespace checkpoint::ipc;
+            std::array<float, 4> const values{1.0f, 2.0f, 3.0f, 4.0f};
+            std::array<MsgQueue, 2>    queues{MsgQueue::Open(Message::RequestChannelName(0, 0)),
+                                              MsgQueue::Open(Message::RequestChannelName(0, 1))};
+            for (uint32_t rank = 0; rank < queues.size(); ++rank)
+            {
+                auto& queue = queues[rank];
+                queue.Push({Message::SnapshotData{.sessionId   = SessionId::Default,
+                                                  .snapshotId  = SnapshotId{40},
+                                                  .globalRank  = Rank{rank},
+                                                  .messageSize = sizeof(values),
+                                                  .offset      = 0}},
+                           reinterpret_cast<char const*>(values.data()),
+                           sizeof(values));
+                queue.Push(
+                    {Message::FinalizeSnapshot{.sessionId = SessionId::Default, .globalRank = Rank{rank}, .snapshotId = SnapshotId{40}}},
+                    nullptr,
+                    0);
+            }
+            static_cast<void>(queues.back().AllocSlot({Message::SnapshotData{}}));
+            std::_Exit(EXIT_SUCCESS);
+        } catch (...) { std::_Exit(EXIT_FAILURE); }
+    }
 
+    ::setenv("NATIVE_CKPT_SERVER_REFERENCE_SCAN_INTERVAL_SECONDS", "1", 0);    // NOLINT(concurrency-mt-unsafe)
     Catch::Session session;
     std::string    registry;
     using namespace Catch::Clara;

@@ -23,8 +23,6 @@ enum class Level : uint8_t
 
 void Init();
 
-void Flush();
-
 void Shutdown();
 
 void LogImpl(Level level, std::string_view message);

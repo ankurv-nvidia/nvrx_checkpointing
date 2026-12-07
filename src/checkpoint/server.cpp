@@ -267,7 +267,6 @@ void Server::InitializeShm_(RankTopology const& topo, Rank rank, uint64_t snapsh
                     std::fill(region.begin() + static_cast<std::ptrdiff_t>(msgQueue.HeaderSize()), region.end(), char{});
                 }
                 INFO("[{}] Checkpoint server started QueueSize={} Waiting for messages...", *this, queueSize);
-                std::fflush(stderr);
                 {
                     std::scoped_lock lock1(_mutex);
                     if (_stopRequested) { throw std::runtime_error("Checkpoint service is stopping"); }
@@ -319,16 +318,6 @@ void Server::HandleMessage(cipc::Message::Header const& hdr, std::span<char cons
 {
     switch (static_cast<cipc::Message::Type>(hdr.index()))
     {
-    case cipc::Message::Type::Ping:
-    {
-        return;
-    }
-    case cipc::Message::Type::Shutdown:
-    {
-        Stop();
-    }
-    break;
-    // break;
     case cipc::Message::Type::ActivateSession:
     {
         auto const& hdr1 = std::get<cipc::Message::ActivateSession>(hdr);
@@ -406,7 +395,6 @@ void Server::Stop()
                     }
                 }
             }
-            std::fflush(stderr);
         }
         for (auto const& msgQueue : _msgQueue)
         {
@@ -1100,7 +1088,8 @@ void Server::HandleRequest_(tcp_stream& stream)    // NOLINT(readability-functio
         std::erase_if(_finalizeWaits,
                       [](std::future<void>& task) { return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
         _finalizeWaits.emplace_back(std::async(std::launch::async, [this, socket = std::move(stream), sessionId, rank] mutable {
-            auto connection = std::move(socket);
+            auto const svcRef     = SvcRef::AcquireInProc();
+            auto       connection = std::move(socket);
             SetThreadName("ncs:planwait");
             connection.expires_never();
             auto const                 deadline = std::chrono::steady_clock::now() + ServerWaitTimeout;
@@ -1415,6 +1404,8 @@ static void StartServer(uint16_t index)
 // Serves the daemon until its references drain, then destroys it, so its slot frees only once it is gone.
 void WaitForAllServersToSpinDown()
 {
+    // A process waiting for its daemons no longer holds them with its own references.
+    SvcRef::SvrReleaseLocalProcRefs(SvcRef::CurrentPid());
     while (true)
     {
         Server* server = nullptr;

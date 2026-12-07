@@ -30,15 +30,18 @@ static std::string GetLogPath()
 { return checkpoint::config::GetConfigValue<checkpoint::config::LogFile>().string(); }
 
 // Detach stdin/stderr so the daemon never blocks on a pipe owned by the departed client.
-// Stdout stays on the launcher pipe for RunServer's "READY\n" handshake (single-write, SIGPIPE ignored).
-// Stderr goes to the log file; if it can't be opened the daemon refuses to start.
-static void RedirectStdio(std::string const& stdoutPath, std::string const& /* stderrPath */)
+static void RedirectStdio(std::string const& stdoutPath, std::string const& stderrPath)
 {
-    // TODO : handle stderrPath separately if needed
-    auto                    logPath     = stdoutPath.empty() ? GetLogPath() : stdoutPath;
+    // The logger reads its file from the environment, so a given stdout path replaces the configured one.
+    if (!stdoutPath.empty()) { ::setenv("NATIVE_CKPT_SERVER_LOG", stdoutPath.c_str(), 1); }    // NOLINT(concurrency-mt-unsafe)
+    auto                    logPath     = stderrPath.empty() ? GetLogPath() : stderrPath;
     static constexpr mode_t LogFileMode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
-    int                     logFd
-        = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, LogFileMode);    // NOLINT(cppcoreguidelines-pro-type-vararg)
+    int                     logFd       = STDERR_FILENO;
+    if (logPath != "-")
+    {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+        logFd = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, LogFileMode);
+    }
     if (logFd < 0)
     {
         // Refuse to start without a log: stderr still points at the launcher pipe here (not yet
@@ -279,7 +282,7 @@ try
         }
         fmt::print(stdout, "READY\n");
         std::error_code ec;
-        std::filesystem::remove(GetLogPath(), ec);
+        if (GetLogPath() != "-") { std::filesystem::remove(GetLogPath(), ec); }
         checkpoint::logging::Shutdown();
 
         return 0;
