@@ -221,9 +221,10 @@ block-beta
 </details>
 
 Key Highlights
+
 - Clone the state-dictionary on python thread, the rest in the background.
 - Scalars and blobs snapshotted synchronously. The rest is snapshotted asynchrously.
-- The daemon has its own network plane that they exchange messages over asynchronously over TCP 
+- The daemon has its own network plane that they exchange messages over asynchronously over TCP
 
 # API Surface
 
@@ -410,7 +411,7 @@ The daemon is auto-launched when the first-reference is acquired and gracefully 
 - The daemon keeps a list of all references.
 - As long as atleast one in-proc reference is alive it does nothing.
 - When all in-proc references are released it checks the pids of the local-proc references
-- When no local-proc reference counts either, it pings the daemons of the remote-proc references, and with none left it spins down.
+- When none of the local-proc references are active (either released of deemed zombies) remote-proc references are checked for validity
 
 ### Daemon lifetime and references
 
@@ -485,7 +486,6 @@ The in-proc mode implies that the daemon will be instantiated inside one of the 
 This is meant to simplify the lifecycle management for scenarios that dont require fault-tolerance or quick recovery (mainly dev scenarios) and hence it requires no additional management.
 
 The daemon holds the rank-process its instantiated in, from exiting, especially if its a coordinator daemon for the job and keeps the process alive unless its ready to wind-down in case of a regular spin-down.
-This is part of the regular
 
 ## Out-of-proc mode : FT-Launcher Integration (Fault-Tolerance)
 
@@ -515,7 +515,7 @@ Here's a consolidated list of behaviors when it comes to ft-launcher and daemon 
   - Diagnostics include daemon coredump (if applicable) and logs.
   - Also includes daemon being unresponsive or hanged (stack trace if hanged)
 
-# Resiliency and Error Handling
+# Resiliency and Error Handling + Propagation
 
 Two principles shape how failures are handled:
 
