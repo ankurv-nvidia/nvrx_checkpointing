@@ -534,13 +534,6 @@ void Init()
     state.logger = std::move(logger);
 }
 
-void Flush()
-{
-    LogTelState&     state = LogTelState::Get();
-    std::scoped_lock lock(state.mutex);
-    if (state.logger) { state.logger->flush(); }
-}
-
 void Shutdown()
 {
     LogTelState&                                  state = LogTelState::Get();
@@ -639,7 +632,7 @@ namespace
 class FileAppender : public otlp::OtlpFileAppender
 {
     public:
-    explicit FileAppender(std::string const& filePath) : _file(filePath, std::ios::out | std::ios::app)
+    explicit FileAppender(std::string const& filePath) : _file(filePath, std::ios::out | std::ios::app), _output(LogTelState::Get().output)
     {
         if (!_file.is_open()) { throw std::runtime_error("Failed to open file: " + filePath); }
         _file.exceptions(std::ios::badbit | std::ios::failbit);
@@ -657,9 +650,10 @@ class FileAppender : public otlp::OtlpFileAppender
     } catch (std::exception const& error)
     {
         if (_warned.exchange(true)) { return; }
-        std::fputs("[native_ckpt:svr][WARN] Dropping telemetry the export file cannot take: ", stderr);
-        std::fputs(error.what(), stderr);
-        std::fputs("\n", stderr);
+        auto* const output = _output ? _output.get() : stderr;
+        std::fputs("[native_ckpt:svr][WARN] Dropping telemetry the export file cannot take: ", output);
+        std::fputs(error.what(), output);
+        std::fputs("\n", output);
     }
 
     bool ForceFlush(std::chrono::microseconds /*timeout*/) noexcept override
@@ -679,9 +673,10 @@ class FileAppender : public otlp::OtlpFileAppender
     } catch (std::exception const&) { return false; }
 
     private:
-    std::mutex        _mutex;
-    std::ofstream     _file;
-    std::atomic<bool> _warned{false};
+    std::mutex                 _mutex;
+    std::ofstream              _file;
+    std::atomic<bool>          _warned{false};
+    std::shared_ptr<std::FILE> _output;
 };
 
 }    // namespace

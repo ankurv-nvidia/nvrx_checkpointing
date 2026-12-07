@@ -2,6 +2,7 @@
 
 #include "CommonMacros.h"
 #include "checkpoint.h"
+#include "config.h"
 #include "messages.h"
 #include "server.h"
 #include "service_client.h"
@@ -131,6 +132,9 @@ class FakePeer
         return _requests;
     }
 
+    std::atomic<bool>     available{true};
+    std::atomic<unsigned> probes{};
+
     private:
     void Serve_()
     {
@@ -149,8 +153,10 @@ class FakePeer
                 std::scoped_lock lock(_mutex);
                 _requests.push_back(fmt::format("{} {}", target, std::string{request[SvcRef::PeerHeader]}));
             }
-            http::response<http::string_body> response{_responder(target), request.version()};
+            http::response<http::string_body> response{available ? _responder(target) : http::status::service_unavailable,
+                                                       request.version()};
             response.body() = "7";
+            if (target == "/api/ping") { ++probes; }
             response.prepare_payload();
             http::write(socket, response, ec);
         }
@@ -164,6 +170,37 @@ class FakePeer
     std::vector<std::string>                        _requests;
     std::thread                                     _thread;
 };
+
+class Shutdown
+{
+    public:
+    Shutdown() : _finished(std::async(std::launch::async, [] { SvcRef::WaitUntilIdle(); }).share()) {}
+    ~Shutdown()
+    {
+        if (_finished.wait_for(5s) != std::future_status::ready) { std::_Exit(EXIT_FAILURE); }
+    }
+
+    bool FinishedWithin(std::chrono::milliseconds timeout) const
+    {
+        if (_finished.wait_for(timeout) != std::future_status::ready) { return false; }
+        _finished.get();
+        return true;
+    }
+
+    private:
+    std::shared_future<void> _finished;
+};
+
+template <typename TPredicate> bool Eventually(TPredicate&& predicate)
+{
+    auto const deadline = std::chrono::steady_clock::now() + 3s;
+    while (!predicate())
+    {
+        if (std::chrono::steady_clock::now() >= deadline) { return false; }
+        std::this_thread::sleep_for(10ms);
+    }
+    return true;
+}
 
 // A ckpttest child in one of the service reference roles, with stdout piped back and stderr in a file.
 class ChildProcess
@@ -416,6 +453,18 @@ try
         WaitForAllServersToSpinDown();
         return EXIT_SUCCESS;
     }
+    if (args.size() == 1 && args[0] == "external-before-owned")
+    {
+        SUPPRESS_WARNINGS_START
+        SUPPRESS_CLANG_WARNING("-Wexit-time-destructors")
+        static std::array<std::shared_ptr<SvcRef::LocalProcCli>, 2> references;
+        SUPPRESS_WARNINGS_END
+        references[0] = SvcRef::CliAcquireLocalProc(0);
+        references[1] = SvcRef::CliAcquireLocalProc(1);
+        if (!references[0] || !references[1]) { return EXIT_FAILURE; }
+        Emit("EXITING");
+        return EXIT_SUCCESS;
+    }
     if (args.size() == 2 && args[0] == "holder")
     {
         auto const reference = SvcRef::CliAcquireLocalProc(static_cast<uint16_t>(std::stoul(std::string{args[1]})));
@@ -568,6 +617,7 @@ TEST_CASE("a held coordinator reference counts only while the coordinator answer
     CHECK(std::ranges::any_of(coordinator->Requests(), [](std::string const& request) { return request.starts_with("/api/ping "); }));
     coordinator.reset();
     REQUIRE(drained.wait_for(10s) == std::future_status::ready);
+    CHECK(held->token != 0);
 }
 
 TEST_CASE("a released coordinator reference no longer holds the service", "[reference][tier1]")
@@ -629,6 +679,23 @@ TEST_CASE("a standalone daemon drops the reference of a killed client", "[refere
     REQUIRE(status.has_value());
     CHECK(*status == EXIT_SUCCESS);
     CHECK(std::chrono::steady_clock::now() - killed < 5s);
+}
+
+TEST_CASE("an exiting host releases clients acquired before its owned daemon", "[reference][tier2]")
+{
+    if (ServiceAnswers(BasePort) || ServiceAnswers(BasePort + 1)) { SKIP("a checkpoint service already listens on a test port"); }
+    auto const   directory   = TestDirectory("reference_exit_cleanup_order");
+    auto const   environment = Environment(directory);
+    ChildProcess server({"server"}, environment, directory / "server.stderr");
+    REQUIRE(server.WaitForLine("READY", 30s));
+    ChildProcess owner({"external-before-owned"}, environment, directory / "owner.stderr");
+    REQUIRE(owner.WaitForLine("EXITING", 30s));
+    auto const ownerStatus = owner.WaitForExit(10s);
+    REQUIRE(ownerStatus.has_value());
+    CHECK(*ownerStatus == EXIT_SUCCESS);
+    auto const serverStatus = server.WaitForExit(10s);
+    REQUIRE(serverStatus.has_value());
+    CHECK(*serverStatus == EXIT_SUCCESS);
 }
 
 TEST_CASE("an in-process coordinator answers a peer's finalize wait before it winds down", "[reference][tier2]")
@@ -742,6 +809,99 @@ TEST_CASE("in-process hosts with telemetry enabled exit cleanly", "[reference][t
     CHECK(*coordinatorStatus == EXIT_SUCCESS);
     CHECK(*peerStatus == EXIT_SUCCESS);
     CHECK(std::filesystem::exists(directory / "otel.jsonl"));
+}
+
+TEST_CASE("self references avoid unnecessary peer probes", "[reference][tier1]")
+{
+    ServiceTimings const timings;
+    FakePeer             peer([](std::string const&) { return http::status::ok; });
+    peer.available = false;
+    static_cast<void>(SvcRef::SvrAcquireRemoteProcRef(peer.Address()));
+    auto     held = SvcRef::AcquireInProc();
+    Shutdown shutdown;
+    CHECK_FALSE(shutdown.FinishedWithin(50ms));
+    CHECK(peer.probes.load() == 0);
+    held.reset();
+    CHECK(shutdown.FinishedWithin(1500ms));
+    CHECK(peer.probes.load() > 0);
+}
+
+TEST_CASE("failed peer references retry while another peer remains alive", "[reference][tier1]")
+{
+    ServiceTimings const timings;
+    FakePeer             firstPeer([](std::string const&) { return http::status::ok; });
+    FakePeer             secondPeer([](std::string const&) { return http::status::ok; });
+    auto&                recovering = firstPeer.Address() < secondPeer.Address() ? firstPeer : secondPeer;
+    auto&                keeper     = firstPeer.Address() < secondPeer.Address() ? secondPeer : firstPeer;
+    recovering.available            = false;
+    auto const first                = SvcRef::SvrAcquireRemoteProcRef(recovering.Address());
+    auto const last                 = SvcRef::SvrAcquireRemoteProcRef(keeper.Address());
+    Shutdown   shutdown;
+    REQUIRE(Eventually([&] { return recovering.probes.load() > 0 && keeper.probes.load() > 0; }));
+    auto const before    = recovering.probes.load();
+    recovering.available = true;
+    SvcRef::SvrReleaseRemoteProcRef(keeper.Address(), last);
+    REQUIRE(Eventually([&] { return recovering.probes.load() > before; }));
+    CHECK_FALSE(shutdown.FinishedWithin(50ms));
+    SvcRef::SvrReleaseRemoteProcRef(recovering.Address(), first);
+    CHECK(shutdown.FinishedWithin(1500ms));
+}
+
+TEST_CASE("outgoing peer references recover while another reference retains the service", "[reference][tier1]")
+{
+    ServiceTimings const timings;
+    FakePeer             firstPeer([](std::string const&) { return http::status::ok; });
+    FakePeer             secondPeer([](std::string const&) { return http::status::ok; });
+    auto&                recovering = firstPeer.Address() < secondPeer.Address() ? firstPeer : secondPeer;
+    auto&                keeper     = firstPeer.Address() < secondPeer.Address() ? secondPeer : firstPeer;
+    auto                 first      = SvcRef::CliAcquireRemoteProc(recovering.Address(), "peer:4100");
+    auto                 last       = SvcRef::CliAcquireRemoteProc(keeper.Address(), "peer:4100");
+    recovering.available            = false;
+    Shutdown shutdown;
+    REQUIRE(Eventually([&] { return recovering.probes.load() > 0 && keeper.probes.load() > 0; }));
+    CHECK(first->token != 0);
+    auto const before    = recovering.probes.load();
+    recovering.available = true;
+    last.reset();
+    REQUIRE(Eventually([&] { return recovering.probes.load() > before; }));
+    CHECK_FALSE(shutdown.FinishedWithin(50ms));
+    first.reset();
+    CHECK(shutdown.FinishedWithin(1500ms));
+}
+
+TEST_CASE("local references start the selected daemon", "[reference][launch][tier1]")
+{
+    constexpr uint16_t Index     = 2;
+    auto               reference = SvcRef::CliAcquireLocalProc(Index);
+    CHECK(TryConnectToCheckpointService(LocalSvrPeer, Index));
+    reference.reset();
+    WaitForAllServersToSpinDown();
+    CHECK(Eventually([] { return !TryConnectToCheckpointService(LocalSvrPeer, Index); }));
+}
+
+TEST_CASE("owned daemon shutdown tolerates concurrent readiness probes", "[reference][server][tier2]")
+{
+    if (checkpoint::config::GetConfigValue<checkpoint::config::ServerDisableInproc>()) { SKIP("requires an owned in-process daemon"); }
+    constexpr uint16_t    Index = 3;
+    std::atomic<unsigned> probes{};
+    auto const            probe = [&](std::stop_token stop) {
+        while (!stop.stop_requested())
+        {
+            if (TryConnectToCheckpointService(LocalSvrPeer, Index)) { ++probes; }
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    std::jthread firstProbe(probe);
+    std::jthread secondProbe(probe);
+    auto         reference = SvcRef::CliAcquireLocalProc(Index);
+    REQUIRE(reference);
+    REQUIRE(Eventually([&] { return probes.load() >= 40; }));
+    reference.reset();
+    WaitForAllServersToSpinDown();
+    REQUIRE(Eventually([] { return !TryConnectToCheckpointService(LocalSvrPeer, Index); }));
+    firstProbe.request_stop();
+    secondProbe.request_stop();
+    CHECK_FALSE(TryConnectToCheckpointService(LocalSvrPeer, Index));
 }
 
 // NOLINTEND(readability-magic-numbers)

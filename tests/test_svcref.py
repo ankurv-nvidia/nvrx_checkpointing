@@ -29,11 +29,31 @@ pytestmark = [
     ),
 ]
 
+_CLEAN_SHUTDOWN_TIMEOUT_SECONDS = 4
+
 _COMMON = """
 import gc
 import os
 import sys
+import time
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 from nvrx_checkpointing import checkpoint
+def request(path, body=b''):
+    with urlopen(Request('http://127.0.0.1:4100' + path, data=body), timeout=2) as response:
+        return response.read()
+def wait_stopped():
+    if os.environ.get('NATIVE_CKPT_SERVER_DISABLE_INPROC') != '1':
+        assert request('/api/ping'), 'in-process daemon stopped before its owner exited'
+        return
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            request('/api/ping')
+        except (URLError, TimeoutError, ConnectionError):
+            return
+        time.sleep(0.05)
+    raise AssertionError('checkpoint service did not stop')
 def create():
     root = checkpoint.model_state.create_root(9100, 0, 1, ['localhost'], 1)
     root.register_state_dict({'value': 1})
@@ -66,7 +86,7 @@ def daemon_env(request: pytest.FixtureRequest, tmp_path: Path) -> dict[str, str]
     return env
 
 
-def _run(env: dict[str, str], script: str) -> None:
+def _run(env: dict[str, str], script: str) -> tuple[str, str]:
     clean_exit = False
     with subprocess.Popen(
         [sys.executable, "-c", _COMMON + textwrap.dedent(script)],
@@ -86,7 +106,7 @@ def _run(env: dict[str, str], script: str) -> None:
                         pass
                 except (URLError, TimeoutError, ConnectionError):
                     clean_exit = True
-                    return
+                    return stdout, stderr
                 time.sleep(0.05)
             pytest.fail("checkpoint service outlived its client")
         finally:
@@ -98,18 +118,33 @@ def _run(env: dict[str, str], script: str) -> None:
                     process.kill()
 
 
-def test_clean_release_has_no_shutdown_grace(daemon_env: dict[str, str]) -> None:
-    _run(
+def test_clean_release_has_no_shutdown_grace(daemon_env: dict[str, str], tmp_path: Path) -> None:
+    stdout, stderr = _run(
         daemon_env,
         """
         from pathlib import Path
+        stderr_before = os.fstat(2)
+        print('training before daemon', file=sys.stderr, flush=True)
         root = create()
+        stderr_after = os.fstat(2)
+        assert (stderr_before.st_dev, stderr_before.st_ino) == (stderr_after.st_dev, stderr_after.st_ino)
+        print('training after daemon', file=sys.stderr, flush=True)
         own_log = Path(os.environ['NATIVE_CKPT_SERVER_LOG'].replace('%p', str(os.getpid())))
         assert own_log.is_file() == (os.environ.get('NATIVE_CKPT_SERVER_DISABLE_INPROC') != '1')
+        print(f'RELEASED_AT={time.monotonic()}', flush=True)
         del root
         gc.collect()
+        wait_stopped()
         """,
     )
+    released_at = float(stdout.split("RELEASED_AT=", 1)[1].splitlines()[0])
+    assert time.monotonic() - released_at < _CLEAN_SHUTDOWN_TIMEOUT_SECONDS, "clean shutdown waited for startup grace"
+    assert "training before daemon" in stderr
+    assert "training after daemon" in stderr
+    assert "[native_ckpt:svr][INFO]" not in stderr
+    logs = list(tmp_path.glob("daemon.*.log"))
+    assert len(logs) == 1
+    assert "[native_ckpt:svr][INFO]" in logs[0].read_text()
 
 
 def test_global_root_is_closed_at_interpreter_exit(daemon_env: dict[str, str]) -> None:
@@ -128,6 +163,7 @@ def test_destructor_finishes_async_cpu_save(daemon_env: dict[str, str], tmp_path
         root.save_async(1, {str(destination)!r})
         del root
         gc.collect()
+        wait_stopped()
         """,
     )
     import torch  # noqa: PLC0415
@@ -139,6 +175,38 @@ def test_destructor_finishes_async_cpu_save(daemon_env: dict[str, str], tmp_path
 
     logs = "\n".join(path.read_text() for path in tmp_path.glob("daemon.*.log"))
     assert re.search(r"\[PERF\] Snapshot=1 Durable ranks=1 \| Time\(us\): activate_to_durable_us=\d+", logs)
+
+
+def test_nonzero_local_rank_can_host(daemon_env: dict[str, str]) -> None:
+    if daemon_env.get("NATIVE_CKPT_SERVER_DISABLE_INPROC") == "1":
+        pytest.skip("checks embedded ownership")
+    daemon_env["LOCAL_RANK"] = "1"
+    _run(
+        daemon_env,
+        """
+        from pathlib import Path
+        root = checkpoint.model_state.create_root(9100, 1, 2, ['localhost'], 2)
+        root.register_state_dict({'value': 1})
+        root.finalize_registry()
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                request('/api/ping')
+                break
+            except (URLError, ConnectionError):
+                assert time.monotonic() < deadline, 'nonzero rank did not start a daemon'
+                time.sleep(0.05)
+        assert Path(os.environ['NATIVE_CKPT_SERVER_LOG'].replace('%p', str(os.getpid()))).is_file()
+        leader = checkpoint.model_state.create_root(9100, 0, 2, ['localhost'], 2)
+        leader.register_state_dict({'value': 1})
+        leader.finalize_registry()
+        root.wait_for_async_completion()
+        leader.wait_for_async_completion()
+        del root, leader
+        gc.collect()
+        wait_stopped()
+        """,
+    )
 
 
 @pytest.mark.parametrize("local_collector", [False, True], ids=["file", "local-collector"])
@@ -155,6 +223,7 @@ def test_telemetry_is_flushed_before_shutdown(daemon_env: dict[str, str], tmp_pa
         root.save_async(1, {str(tmp_path / "checkpoint")!r})
         del root
         gc.collect()
+        wait_stopped()
         """,
     )
     assert '"ckpt.save"' in destination.read_text()
