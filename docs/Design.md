@@ -16,7 +16,7 @@
     - Avoid strong pytorch dependency
   - Auto-Quantization/Dequantization for checkpointing
 - Infrastructure generality, redundancy and resiliency
-  - Tunable policies for Mem-IO / Network-IO / Disk-IO preferences
+  - Tunable policies for Mem-IO / Network-IO / Disk-IO preferences as applicable to clusters running the workloads
     - There are cases where network-io maybe faster than disk-io
     - Disk might not be big enough
     - Not enough RAM
@@ -34,6 +34,7 @@ Key Highlights
 - The daemon has its own network plane that they exchange messages over asynchronously over TCP never blocking or reusing the training-job network plane.
 
 ```mermaid
+%%{init: {"theme":"base","fontFamily":"Arial, sans-serif","themeVariables":{"fontFamily":"Arial, sans-serif","fontSize":"16px","primaryTextColor":"#172235"}}}%%
 block-beta
   columns 1
   block:time
@@ -127,9 +128,10 @@ block-beta
   style keyrow fill:none,stroke:none
 ```
 
-Figure 2. Async save in this desig
+Figure 1. Async save in this design
 
 ```mermaid
+%%{init: {"theme":"base","fontFamily":"Arial, sans-serif","themeVariables":{"fontFamily":"Arial, sans-serif","fontSize":"16px","primaryTextColor":"#172235"}}}%%
 block-beta
   columns 1
   block:time
@@ -213,7 +215,7 @@ block-beta
   style peers fill:#8080801a,stroke:none
 ```
 
-Figure 1. Async save in nvrx-python
+Figure 2. Async save in nvrx-python
 
 # Implementation Notes
 
@@ -270,16 +272,11 @@ root = checkpoint.model_state.create_root(
     session_id, rank, world_size, peers,
     ranks_per_peer=0, peers_per_node=1,
 )
-root.register_state_dict(state_dict)  # Queues native state cloning.
-root.finalize_registry()  # Queues planning and shared-memory setup.
-root.wait_for_async_completion()  # Waits for registration and planning.
+# (async) clone state-dict inside root.
+root.register_state_dict(state_dict)
+# wait for blobs and scalar snapshotting to complete (make it sync)
+root.wait_for_async_completion()
 ```
-
-`register_state_dict()` creates a native clone of the state dictionary. Tensor entries retain metadata and references for later capture.
-
-`finalize_registry()` is currently required before saving, but this explicit step may go away soon.
-
-Subsequent `register_state_dict()` calls refresh values and snapshot blobs and scalars. This work is queued; `wait_for_async_completion()` waits for it to finish.
 
 ## Save Checkpoint: Megatron
 
@@ -287,21 +284,10 @@ Combined high-level flow of `save_checkpoint()` and `save_state_dict_checkpoint(
 
 ```python
 maybe_finalize_async_save(blocking=True)  # Finishes the previous save.
-
-state_dict = generate_state_dict(...)
-maybe_save_dataloader_state(...)
-captured = ...  # Preprocessed shards and serialized common state.
-
-root = writer.root
-root.register_state_dict(captured)  # Queues current-state refresh.
-
-if writer.snapshot_id is None:  # Initializes planning on the first save.
-    root.finalize_registry()
-    root.wait_for_async_completion()
-
-writer.snapshot_id = iteration
-root.save_async(iteration, checkpoint_dir)  # Queues payload capture.
-root.wait_for_async_completion()  # Waits for tensor D2H and submission.
+root.register_state_dict(state_dict)  # (async)refresh the state-tree
+root.wait_for_async_completion() # (sync) wait for scalar + blob snapshot
+root.save_async(iteration, checkpoint_dir)  # (async) begin tensor snapshot.
+root.wait_for_async_completion()  # waits for tensor D2H and submission.
 
 future = _executor.submit(
     checkpoint.wait_for_ckpt_finalize, root.session_id, iteration
@@ -309,13 +295,11 @@ future = _executor.submit(
 _pending = _PendingSave(future)
 
 if args.async_save:
-    _pending.add_finalize_fn(finalize_fn)  # Publishes on a later poll.
+    _pending.add_finalize_fn(finalize_fn)  # enqueue finalize when storage completes.
 else:
     maybe_finalize_async_save(blocking=True)  # Waits for storage.
     finalize_fn()  # Publishes the tracker on rank zero.
 ```
-
-`wait_for_async_completion()` finishes queued registration, capture, and transfer, including tensor D2H. `wait_for_ckpt_finalize()` waits for storage completion. Asynchronous saves wait for storage in the background; Megatron polls or drains the queue to run finalizers. The finalizer publishes the latest-checkpoint tracker on rank zero.
 
 ## Load Checkpoint (TBD)
 
@@ -441,64 +425,63 @@ A daemon runs exactly as long as a reference keeps it alive. Each reference is a
 The diagram below shows a typical lifetime reference acquisition/release during the lifetime of a training process
 
 ```mermaid
+%%{init: {"theme":"base","fontSize":24,"fontFamily":"Arial, sans-serif","themeVariables":{"fontSize":"24px","fontFamily":"Arial, sans-serif","primaryTextColor":"#111111","noteTextColor":"#111111"},"sequence":{"useMaxWidth":false,"actorMargin":8,"width":82,"height":58,"boxMargin":8,"boxTextMargin":7,"noteMargin":6,"messageMargin":6,"mirrorActors":false,"wrap":false,"wrapPadding":6,"actorFontSize":24,"messageFontSize":24,"noteFontSize":24},"themeCSS":"text { font-family: Arial, sans-serif !important; } text.actor, text.labelText, text.loopText, text.sectionTitle, text.text { font-size: 23.7302px !important; font-weight: 600 !important; } text.noteText { font-size: 22.5437px !important; } text.messageText { font-size: 18.9841px !important; }"}}%%
 sequenceDiagram
-    participant rank as Training rank k
+    participant rank as Training<br/>rank k
     box rgba(80, 130, 230, 0.12) Daemon k
         participant dsrv as server
         participant dcli as client
     end
-    box rgba(230, 140, 50, 0.12) Coordinator daemon 0
+    box rgba(230, 140, 50, 0.12) Coordinator<br/>daemon 0
         participant ccli as client
         participant csrv as server
     end
-    participant crank as Training rank 0
-    Note over rank,dsrv: local-proc
-    rank->>dsrv: /api/acquirelocalref/{pid}
+    participant crank as Training<br/>rank 0
+    Note over rank,dsrv:local-proc
+    rank->>dsrv:/api/acquirelocalref/{pid}
     activate dsrv
-    dsrv-->>rank: token
+    dsrv-->>rank:token
     activate rank
-    Note over csrv,crank: local-proc
-    crank->>csrv: /api/acquirelocalref/{pid}
+    Note over csrv,crank:local-proc
+    crank->>csrv:/api/acquirelocalref/{pid}
     activate csrv
-    csrv-->>crank: token
+    csrv-->>crank:token
     activate crank
-    Note over dcli,csrv: remote-proc
-    dcli->>csrv: /api/peer/acquireref
+    Note over dcli,csrv:remote-proc
+    dcli->>csrv:/api/peer/acquireref
     activate csrv
-    csrv-->>dcli: token
+    csrv-->>dcli:token
     activate dcli
-    Note over dsrv: in-proc
+    Note over dsrv:in-proc
     activate dsrv
-    dcli->>csrv: /api/peer/writeckptcomplete/{session}/{rank}/{snapshot}
+    dcli->>csrv:/api/peer/writeckptcomplete/<br/>{session}/{rank}/{snapshot}
     deactivate dsrv
-    ccli->>dsrv: /api/peer/writeckptcomplete/{session}/0/{snapshot}
-    dcli->>csrv: /api/peer/releaseref/{token}
+    ccli->>dsrv:/api/peer/writeckptcomplete/<br/>{session}/0/{snapshot}
+    dcli->>csrv:/api/peer/releaseref/{token}
     deactivate dcli
     deactivate csrv
     loop wind-down
-        dsrv--)rank: pid check
-        csrv--)crank: pid check
+        dsrv--)rank:pid check
+        csrv--)crank:pid check
     end
     deactivate rank
     destroy rank
-    rank->>dsrv: /api/releaselocalref/{pid}/{token}
+    rank->>dsrv:/api/releaselocalref/{pid}/<br/>{token}
     deactivate dsrv
     deactivate crank
     destroy crank
-    crank->>csrv: /api/releaselocalref/{pid}/{token}
+    crank->>csrv:/api/releaselocalref/{pid}/<br/>{token}
     deactivate csrv
 ```
 
-Figure 4. Daemon lifetime and references
-
-To avoid hangs due to crashes the local-proc-ref and remote-proc-ref have a mechanism ensure the validity of the reference which typically kicks in when all the in-procs refs are released. Validity checks stop as soon as it find the first valid reference that will keep the daemon alive
+To avoid hangs due to crashes the local-proc-ref and remote-proc-ref have a mechanism to ensure the validity of the reference which typically kicks in when all the in-procs refs are released. Validity checks stop as soon as it find the first valid reference that will keep the daemon alive
 
 - local-proc-refs (client-PID) validity checks are performed (at a configurable interval) after all in-proc references are released and checks if the associated process (pid) is still alive.
 - remote-proc-refs (client-ping) validity checks are performed after all local-proc references are released (or rendered inactive) and checks if the associated client is responding to pings.
 
 ## FT-Launcher Integration (Fault-Tolerance) : Externally managed.
 
-The ft-launcher is component responsible for tracking the individual rank processes and restarting in case of errors or exceptions happening on any of the ranks. The section describes extension of the ft-launcher's umbrella to include tracking and crash-diagnostics on the daemon. While the daemon does provide auto-start/spin-down behavior to avoid requiring a separate pre-launch mechanism the ft-launcher integration forces manual lifetime management by launching it manually (epilogue to training jobs) as well as spinning down manually (prologue)
+The ft-launcher is a component responsible for tracking the individual rank processes and restarting in case of errors or exceptions happening on any of the ranks. The section describes extension of the ft-launcher's umbrella to include tracking and crash-diagnostics on the daemon. While the daemon does provide auto-start/spin-down behavior to avoid requiring a separate pre-launch mechanism the ft-launcher integration forces manual lifetime management by launching it manually (epilogue to training jobs) as well as spinning down manually (prologue)
 
 In an ideal world we dont expect the daemon to ever crash or exit during a training run so all unexpected process terminations are considered fatal and invoke the fault-diagnostics as well as fault-recovery routines, causing the training to restart.
 
@@ -508,7 +491,7 @@ Here's a consolidated list of behaviors when it comes to ft-launcher and daemon 
 - Recovery start : Daemon is launched if not already present
   - The previous daemon process from earlier is continued to be used across all nodes.
   - The cycle id is used as a session-id for the daemon which insulate the workflow of this cycle from any partial workflow state from last cycle
-  - This mechanism in future will be used to provide quick-load-checkpoint by using the in-memory snapshot from previous session.
+  - This mechanism in future will be used to provide a quick-load-checkpoint by using the in-memory snapshot from the previous session.
 - Logging: Redirect to itself.
   - ft-launcher launches daemon with cli-args (TODO)to capture its logging
   - One consolidated log per cycle
@@ -541,9 +524,9 @@ Stages 4-8 run for every save:
 
 4. Snapshot activation. The training loop blocks at three gates:
    - Gate 4.1 snapshot-plan-gate: waits for the rank's snapshot plan and raises any session error.
-   - Gate 4.2 prev-snapshot-gate: waits until the a previous active snapshot is finalized and its callback has run, and raises that snapshot's error, if any.
-     - TODO_CROSS_SESSION_GATE This also includes the "cross-session-gate" from the daemon that makes sure lingering active snapshots from zombied sessions on the same output location are _quiescent\*: (finalized, with no write in flight).
-       - OPEN-QUESTION Should we limit this to sessions with Same output location. Is it the checkpoint root or the per-iteration directory?
+   - Gate 4.2 prev-snapshot-gate: waits until a previous active snapshot is finalized and its callback has run, and raises that snapshot's error, if any.
+     - TODO_CROSS_SESSION_GATE This also includes the "cross-session-gate" from the daemon that makes sure lingering active snapshots from zombied sessions on the same output location are quiescent\*: (finalized, with no write in flight).
+       - OPEN-QUESTION Should we limit this to sessions with the same output location. Is it the checkpoint root or the per-iteration directory?
 5. Transfer. Scalars and blobs are captured synchronously, before save_checkpoint returns. Tensors are copied device-to-host (D2H) in the background into the daemon's shared memory, and the next optimizer step waits on an event until the copy is done.
 6. Durability. In the background, each daemon writes its ranks' shards and reports each rank's result to the coordinator.
 7. Disk finalization. In the background, the coordinator waits for every rank's result, writes the metadata, and finalizes the snapshot with one verdict: succeeded, or failed with the collected errors.
@@ -553,6 +536,7 @@ Stages 4-8 run for every save:
 ## Error outlets
 
 ```mermaid
+%%{init: {"theme":"base","fontFamily":"Arial, sans-serif","fontSize":25,"themeVariables":{"fontFamily":"Arial, sans-serif","fontSize":"25px","primaryTextColor":"#172235"},"flowchart":{"useMaxWidth":false,"htmlLabels":false,"nodeSpacing":8,"rankSpacing":12,"padding":4,"diagramPadding":6,"wrappingWidth":160}}}%%
 flowchart TB
     subgraph CYC ["Once per training cycle"]
         direction LR
@@ -594,7 +578,7 @@ Figure 5. Error outlets
 - Outlet 2, callback 8.1 (asynchronous) delivers snapshot errors from stages 4-8. Daemons record failures on the snapshot and report them to the coordinator, which aggregates them into the job-wide verdict. Callback 8.1 hands a failed verdict to the training loop, which raises it at its next sync point: the per-iteration poll (maybe_finalize_async_save) or gate 4.2 of the next save.
 - Fatal. A daemon crash or hang, or a rank crash, bypasses both outlets. The FT launcher collects diagnostics and restarts training as the next cycle.
 
-A snapshot is active until stage 7 finalizes it. Only callback 8.1 of a succeeded snapshot publishes it as the checkpoint to resume from (for Megatron, rank 0 writes the latest-checkpoint tracker file). A failed or partial snapshot is never published or reused, so the last published checkpoint stays the recovery point.
+A snapshot is active until stage 7 finalizes it. Only callback 8.1 of a succeeded snapshot publishes it as the checkpoint to resume from (for Megatron, rank 0 writes the latest-checkpoint tracker file). A failed or partial snapshot is never published or reused, so the last published checkpoint stays the recovery point
 
 ### Errors by stage
 
@@ -605,7 +589,7 @@ A rank that raises usually exits, and the FT launcher then stops the other ranks
 #### Stage 1 : Rank 1 cannot attach to its daemon
 
 ```mermaid
-%%{init: {"gantt": {"fontSize": 16, "sectionFontSize": 16, "barHeight": 26, "barGap": 6, "leftPadding": 110, "topPadding": 50}}}%%
+%%{init: {"theme":"base","fontFamily":"Arial, sans-serif","fontSize":20,"themeVariables":{"fontFamily":"Arial, sans-serif","fontSize":"20px","textColor":"#172235","titleColor":"#172235","taskTextColor":"#172235","taskTextOutsideColor":"#172235","taskTextDarkColor":"#172235","taskBkgColor":"#c4caed","taskBorderColor":"#737db5","activeTaskBkgColor":"#b2cef4","activeTaskBorderColor":"#5c87be","doneTaskBkgColor":"#d9dde3","doneTaskBorderColor":"#8c939e","critBkgColor":"#f07b7b","critBorderColor":"#c62c2c","sectionBkgColor":"#eaf0f6","altSectionBkgColor":"#fff8d8","sectionBkgColor2":"#eaf0f6","gridColor":"#d7dfe9"},"gantt":{"fontSize":20,"sectionFontSize":20,"barHeight":42,"barGap":16,"leftPadding":140,"rightPadding":50,"topPadding":50,"useWidth":1112,"useMaxWidth":true},"themeCSS":".grid .tick text { font-size: 20px; stroke: none; } .grid .tick line { stroke: #d7dfe9; } .sectionTitle { font-weight: 600; }"}}%%
 gantt
     dateFormat HH:mm
     axisFormat t+%M
@@ -638,7 +622,7 @@ For example, rank 1 cannot map daemon 1's shared memory. Rank 1's client library
 #### Stage 2 : Daemon 1 rejects rank 1's registry
 
 ```mermaid
-%%{init: {"gantt": {"fontSize": 16, "sectionFontSize": 16, "barHeight": 26, "barGap": 6, "leftPadding": 110, "topPadding": 50}}}%%
+%%{init: {"theme":"base","fontFamily":"Arial, sans-serif","fontSize":20,"themeVariables":{"fontFamily":"Arial, sans-serif","fontSize":"20px","textColor":"#172235","titleColor":"#172235","taskTextColor":"#172235","taskTextOutsideColor":"#172235","taskTextDarkColor":"#172235","taskBkgColor":"#c4caed","taskBorderColor":"#737db5","activeTaskBkgColor":"#b2cef4","activeTaskBorderColor":"#5c87be","doneTaskBkgColor":"#d9dde3","doneTaskBorderColor":"#8c939e","critBkgColor":"#f07b7b","critBorderColor":"#c62c2c","sectionBkgColor":"#eaf0f6","altSectionBkgColor":"#fff8d8","sectionBkgColor2":"#eaf0f6","gridColor":"#d7dfe9"},"gantt":{"fontSize":20,"sectionFontSize":20,"barHeight":42,"barGap":16,"leftPadding":140,"rightPadding":50,"topPadding":50,"useWidth":1112,"useMaxWidth":true},"themeCSS":".grid .tick text { font-size: 20px; stroke: none; } .grid .tick line { stroke: #d7dfe9; } .sectionTitle { font-weight: 600; }"}}%%
 gantt
     dateFormat HH:mm
     axisFormat t+%M
@@ -672,7 +656,7 @@ For example, the registry holds a tensor type that the daemon does not support. 
 #### Stage 3 : The coordinator cannot merge the registries
 
 ```mermaid
-%%{init: {"gantt": {"fontSize": 16, "sectionFontSize": 16, "barHeight": 26, "barGap": 6, "leftPadding": 110, "topPadding": 50}}}%%
+%%{init: {"theme":"base","fontFamily":"Arial, sans-serif","fontSize":20,"themeVariables":{"fontFamily":"Arial, sans-serif","fontSize":"20px","textColor":"#172235","titleColor":"#172235","taskTextColor":"#172235","taskTextOutsideColor":"#172235","taskTextDarkColor":"#172235","taskBkgColor":"#c4caed","taskBorderColor":"#737db5","activeTaskBkgColor":"#b2cef4","activeTaskBorderColor":"#5c87be","doneTaskBkgColor":"#d9dde3","doneTaskBorderColor":"#8c939e","critBkgColor":"#f07b7b","critBorderColor":"#c62c2c","sectionBkgColor":"#eaf0f6","altSectionBkgColor":"#fff8d8","sectionBkgColor2":"#eaf0f6","gridColor":"#d7dfe9"},"gantt":{"fontSize":20,"sectionFontSize":20,"barHeight":42,"barGap":16,"leftPadding":140,"rightPadding":50,"topPadding":50,"useWidth":1112,"useMaxWidth":true},"themeCSS":".grid .tick text { font-size: 20px; stroke: none; } .grid .tick line { stroke: #d7dfe9; } .sectionTitle { font-weight: 600; }"}}%%
 gantt
     dateFormat HH:mm
     axisFormat t+%M
@@ -707,7 +691,7 @@ For example, rank 0 and rank 1 register the same tensor with different global sh
 #### Stage 4 : Daemon 1 rejects the activation of snapshot N
 
 ```mermaid
-%%{init: {"gantt": {"fontSize": 16, "sectionFontSize": 16, "barHeight": 26, "barGap": 6, "leftPadding": 110, "topPadding": 50}}}%%
+%%{init: {"theme":"base","fontFamily":"Arial, sans-serif","fontSize":20,"themeVariables":{"fontFamily":"Arial, sans-serif","fontSize":"20px","textColor":"#172235","titleColor":"#172235","taskTextColor":"#172235","taskTextOutsideColor":"#172235","taskTextDarkColor":"#172235","taskBkgColor":"#c4caed","taskBorderColor":"#737db5","activeTaskBkgColor":"#b2cef4","activeTaskBorderColor":"#5c87be","doneTaskBkgColor":"#d9dde3","doneTaskBorderColor":"#8c939e","critBkgColor":"#f07b7b","critBorderColor":"#c62c2c","sectionBkgColor":"#eaf0f6","altSectionBkgColor":"#fff8d8","sectionBkgColor2":"#eaf0f6","gridColor":"#d7dfe9"},"gantt":{"fontSize":20,"sectionFontSize":20,"barHeight":42,"barGap":16,"leftPadding":140,"rightPadding":50,"topPadding":50,"useWidth":1112,"useMaxWidth":true},"themeCSS":".grid .tick text { font-size: 20px; stroke: none; } .grid .tick line { stroke: #d7dfe9; } .sectionTitle { font-weight: 600; }"}}%%
 gantt
     dateFormat HH:mm
     axisFormat t+%M
@@ -742,7 +726,7 @@ For example, daemon 1 cannot reserve shared memory for snapshot N. Save N still 
 #### Stage 5 : Rank 1's D2H copy fails
 
 ```mermaid
-%%{init: {"gantt": {"fontSize": 16, "sectionFontSize": 16, "barHeight": 26, "barGap": 6, "leftPadding": 110, "topPadding": 50}}}%%
+%%{init: {"theme":"base","fontFamily":"Arial, sans-serif","fontSize":20,"themeVariables":{"fontFamily":"Arial, sans-serif","fontSize":"20px","textColor":"#172235","titleColor":"#172235","taskTextColor":"#172235","taskTextOutsideColor":"#172235","taskTextDarkColor":"#172235","taskBkgColor":"#c4caed","taskBorderColor":"#737db5","activeTaskBkgColor":"#b2cef4","activeTaskBorderColor":"#5c87be","doneTaskBkgColor":"#d9dde3","doneTaskBorderColor":"#8c939e","critBkgColor":"#f07b7b","critBorderColor":"#c62c2c","sectionBkgColor":"#eaf0f6","altSectionBkgColor":"#fff8d8","sectionBkgColor2":"#eaf0f6","gridColor":"#d7dfe9"},"gantt":{"fontSize":20,"sectionFontSize":20,"barHeight":42,"barGap":16,"leftPadding":140,"rightPadding":50,"topPadding":50,"useWidth":1112,"useMaxWidth":true},"themeCSS":".grid .tick text { font-size: 20px; stroke: none; } .grid .tick line { stroke: #d7dfe9; } .sectionTitle { font-weight: 600; }"}}%%
 gantt
     dateFormat HH:mm
     axisFormat t+%M
@@ -778,7 +762,7 @@ Rank 1's client library keeps the D2H error, so no daemon learns of it and rank 
 #### Stage 6 : Daemon 1 cannot write rank 1's shards
 
 ```mermaid
-%%{init: {"gantt": {"fontSize": 16, "sectionFontSize": 16, "barHeight": 26, "barGap": 6, "leftPadding": 110, "topPadding": 50}}}%%
+%%{init: {"theme":"base","fontFamily":"Arial, sans-serif","fontSize":20,"themeVariables":{"fontFamily":"Arial, sans-serif","fontSize":"20px","textColor":"#172235","titleColor":"#172235","taskTextColor":"#172235","taskTextOutsideColor":"#172235","taskTextDarkColor":"#172235","taskBkgColor":"#c4caed","taskBorderColor":"#737db5","activeTaskBkgColor":"#b2cef4","activeTaskBorderColor":"#5c87be","doneTaskBkgColor":"#d9dde3","doneTaskBorderColor":"#8c939e","critBkgColor":"#f07b7b","critBorderColor":"#c62c2c","sectionBkgColor":"#eaf0f6","altSectionBkgColor":"#fff8d8","sectionBkgColor2":"#eaf0f6","gridColor":"#d7dfe9"},"gantt":{"fontSize":20,"sectionFontSize":20,"barHeight":42,"barGap":16,"leftPadding":140,"rightPadding":50,"topPadding":50,"useWidth":1112,"useMaxWidth":true},"themeCSS":".grid .tick text { font-size: 20px; stroke: none; } .grid .tick line { stroke: #d7dfe9; } .sectionTitle { font-weight: 600; }"}}%%
 gantt
     dateFormat HH:mm
     axisFormat t+%M
@@ -816,7 +800,7 @@ For example, node 1's file system is full. Both ranks call save N+1 before N's v
 #### Stage 7 : The coordinator cannot write the metadata
 
 ```mermaid
-%%{init: {"gantt": {"fontSize": 16, "sectionFontSize": 16, "barHeight": 26, "barGap": 6, "leftPadding": 110, "topPadding": 50}}}%%
+%%{init: {"theme":"base","fontFamily":"Arial, sans-serif","fontSize":20,"themeVariables":{"fontFamily":"Arial, sans-serif","fontSize":"20px","textColor":"#172235","titleColor":"#172235","taskTextColor":"#172235","taskTextOutsideColor":"#172235","taskTextDarkColor":"#172235","taskBkgColor":"#c4caed","taskBorderColor":"#737db5","activeTaskBkgColor":"#b2cef4","activeTaskBorderColor":"#5c87be","doneTaskBkgColor":"#d9dde3","doneTaskBorderColor":"#8c939e","critBkgColor":"#f07b7b","critBorderColor":"#c62c2c","sectionBkgColor":"#eaf0f6","altSectionBkgColor":"#fff8d8","sectionBkgColor2":"#eaf0f6","gridColor":"#d7dfe9"},"gantt":{"fontSize":20,"sectionFontSize":20,"barHeight":42,"barGap":16,"leftPadding":140,"rightPadding":50,"topPadding":50,"useWidth":1112,"useMaxWidth":true},"themeCSS":".grid .tick text { font-size: 20px; stroke: none; } .grid .tick line { stroke: #d7dfe9; } .sectionTitle { font-weight: 600; }"}}%%
 gantt
     dateFormat HH:mm
     axisFormat t+%M
@@ -852,7 +836,7 @@ The coordinator's metadata write fails after every shard is on disk, and N is un
 #### Stage 8 : Rank 0's finalization routine fails
 
 ```mermaid
-%%{init: {"gantt": {"fontSize": 16, "sectionFontSize": 16, "barHeight": 26, "barGap": 6, "leftPadding": 110, "topPadding": 50}}}%%
+%%{init: {"theme":"base","fontFamily":"Arial, sans-serif","fontSize":20,"themeVariables":{"fontFamily":"Arial, sans-serif","fontSize":"20px","textColor":"#172235","titleColor":"#172235","taskTextColor":"#172235","taskTextOutsideColor":"#172235","taskTextDarkColor":"#172235","taskBkgColor":"#c4caed","taskBorderColor":"#737db5","activeTaskBkgColor":"#b2cef4","activeTaskBorderColor":"#5c87be","doneTaskBkgColor":"#d9dde3","doneTaskBorderColor":"#8c939e","critBkgColor":"#f07b7b","critBorderColor":"#c62c2c","sectionBkgColor":"#eaf0f6","altSectionBkgColor":"#fff8d8","sectionBkgColor2":"#eaf0f6","gridColor":"#d7dfe9"},"gantt":{"fontSize":20,"sectionFontSize":20,"barHeight":42,"barGap":16,"leftPadding":140,"rightPadding":50,"topPadding":50,"useWidth":1112,"useMaxWidth":true},"themeCSS":".grid .tick text { font-size: 20px; stroke: none; } .grid .tick line { stroke: #d7dfe9; } .sectionTitle { font-weight: 600; }"}}%%
 gantt
     dateFormat HH:mm
     axisFormat t+%M
@@ -887,7 +871,7 @@ N succeeds, but gate 8.1 snapshot-finalization-gate fails on rank 0, for example
 #### Fatal : Daemon 1 crashes
 
 ```mermaid
-%%{init: {"gantt": {"fontSize": 16, "sectionFontSize": 16, "barHeight": 26, "barGap": 6, "leftPadding": 110, "topPadding": 50}}}%%
+%%{init: {"theme":"base","fontFamily":"Arial, sans-serif","fontSize":20,"themeVariables":{"fontFamily":"Arial, sans-serif","fontSize":"20px","textColor":"#172235","titleColor":"#172235","taskTextColor":"#172235","taskTextOutsideColor":"#172235","taskTextDarkColor":"#172235","taskBkgColor":"#c4caed","taskBorderColor":"#737db5","activeTaskBkgColor":"#b2cef4","activeTaskBorderColor":"#5c87be","doneTaskBkgColor":"#d9dde3","doneTaskBorderColor":"#8c939e","critBkgColor":"#f07b7b","critBorderColor":"#c62c2c","sectionBkgColor":"#eaf0f6","altSectionBkgColor":"#fff8d8","sectionBkgColor2":"#eaf0f6","gridColor":"#d7dfe9"},"gantt":{"fontSize":20,"sectionFontSize":20,"barHeight":42,"barGap":16,"leftPadding":140,"rightPadding":50,"topPadding":50,"useWidth":1112,"useMaxWidth":true},"themeCSS":".grid .tick text { font-size: 20px; stroke: none; } .grid .tick line { stroke: #d7dfe9; } .sectionTitle { font-weight: 600; }"}}%%
 gantt
     dateFormat HH:mm
     axisFormat t+%M
@@ -926,36 +910,37 @@ See [Overlapping sessions](#overlapping-sessions-a-new-cycle-while-the-previous-
 ## How an error reaches every rank
 
 ```mermaid
+%%{init: {"theme":"base","fontSize":24,"fontFamily":"Arial, sans-serif","themeVariables":{"fontSize":"24px","fontFamily":"Arial, sans-serif","primaryTextColor":"#111111","noteTextColor":"#111111"},"sequence":{"useMaxWidth":false,"actorMargin":8,"width":82,"height":58,"boxMargin":8,"boxTextMargin":7,"noteMargin":6,"messageMargin":6,"mirrorActors":false,"wrap":false,"wrapPadding":6,"actorFontSize":24,"messageFontSize":24,"noteFontSize":24},"themeCSS":"text { font-family: Arial, sans-serif !important; } text.actor, text.labelText, text.loopText, text.sectionTitle, text.text { font-size: 19.072px !important; font-weight: 600 !important; } text.noteText { font-size: 18.1184px !important; } text.messageText { font-size: 15.2576px !important; }"}}%%
 sequenceDiagram
     participant R as Rank R
     participant LD as Rank R's<br/>daemon
     participant CO as Coordinator<br/>(peer 0)
     participant PD as Peer<br/>daemons
 
-    R->>LD: [4] activate N<br/>[5] scalars, blobs
-    Note right of R: save returns,<br/>training continues
-    R->>LD: [5] tensors D2H<br/>in the background
-    LD->>CO: [6] rank R's result
-    PD->>CO: [6] other results
+    R->>LD:[4] activate N<br/>[5] scalars, blobs
+    Note right of R:save returns,<br/>training continues
+    R->>LD:[5] tensors D2H<br/>in the background
+    LD->>CO:[6] rank R's result
+    PD->>CO:[6] other results
     alt success
-        CO->>CO: [7] every result OK,<br/>metadata written,<br/>N succeeded
+        CO->>CO:[7] every result OK,<br/>metadata written,<br/>N succeeded
     else failure
-        CO->>CO: [7] a daemon recorded<br/>an error, N failed
+        CO->>CO:[7] a daemon recorded<br/>an error, N failed
     end
-    CO->>PD: [8] one verdict,<br/>tree relay
-    CO->>LD: [8] same verdict
-    LD->>R: [8] notify clients
+    CO->>PD:[8] one verdict,<br/>tree relay
+    CO->>LD:[8] same verdict
+    LD->>R:[8] notify clients
     alt N succeeded
         rect rgba(22,163,74,0.12)
-            R->>R: [8.1] publish N
+            R->>R:[8.1] publish N
         end
     else N failed
         rect rgba(220,38,38,0.12)
-            R->>R: [8.1] hand the error<br/>to the training loop
-            Note right of R: next poll or gate 4.2<br/>raises it (Outlet 2)
+            R->>R:[8.1] hand the error<br/>to the training loop
+            Note right of R:next poll or gate 4.2<br/>raises it (Outlet 2)
         end
     end
-    Note over R,PD: Every rank receives the same verdict.<br/>A D2H failure on rank R never reaches<br/>a daemon, so only rank R learns of it,<br/>and N cannot finalize without rank R's<br/>result (see Open questions).
+    Note over R,PD:Every rank receives the same<br/>verdict.<br/>A D2H failure on rank R never<br/>reaches<br/>a daemon, so only rank R learns<br/>of it,<br/>and N cannot finalize without<br/>rank R's<br/>result (see Open questions).
 ```
 
 Figure 6. How an error reaches every rank
@@ -967,40 +952,41 @@ An error that occurs in or reaches a daemon becomes job-wide: the coordinator ag
 ### Overlapping snapshots in one session
 
 ```mermaid
+%%{init: {"theme":"base","fontSize":24,"fontFamily":"Arial, sans-serif","themeVariables":{"fontSize":"24px","fontFamily":"Arial, sans-serif","primaryTextColor":"#111111","noteTextColor":"#111111"},"sequence":{"useMaxWidth":false,"actorMargin":8,"width":82,"height":58,"boxMargin":8,"boxTextMargin":7,"noteMargin":6,"messageMargin":6,"mirrorActors":false,"wrap":false,"wrapPadding":6,"actorFontSize":24,"messageFontSize":24,"noteFontSize":24},"themeCSS":"text { font-family: Arial, sans-serif !important; } text.actor, text.labelText, text.loopText, text.sectionTitle, text.text { font-size: 16.7245px !important; font-weight: 600 !important; } text.noteText { font-size: 15.8883px !important; } text.messageText { font-size: 13.3796px !important; }"}}%%
 sequenceDiagram
     participant TL as Training<br/>loop
     participant CL as Client<br/>library
     participant D as Daemons
 
-    Note over TL,D: N-1 is published, the recovery point
-    TL->>CL: save N
-    CL->>D: [4] activate N<br/>[5] scalars, blobs
-    CL-->>TL: save N returns
+    Note over TL,D:N-1 is published, the recovery<br/>point
+    TL->>CL:save N
+    CL->>D:[4] activate N<br/>[5] scalars, blobs
+    CL-->>TL:save N returns
     par training continues
-        TL->>CL: per-iteration poll
-        CL-->>TL: nothing to raise
+        TL->>CL:per-iteration poll
+        CL-->>TL:nothing to raise
     and snapshot N stays active
-        CL->>D: [5] tensors D2H
-        D->>D: [6] write shards
+        CL->>D:[5] tensors D2H
+        D->>D:[6] write shards
     end
     break N fails before save N+1
-        D->>CL: [7, 8] N failed
-        CL->>CL: [8.1] callback takes<br/>N's error
-        CL-->>TL: next poll raises it,<br/>the rank exits
+        D->>CL:[7, 8] N failed
+        CL->>CL:[8.1] callback takes<br/>N's error
+        CL-->>TL:next poll raises it,<br/>the rank exits
     end
-    TL->>CL: save N+1
+    TL->>CL:save N+1
     rect rgba(255,165,0,0.12)
-        Note over TL,CL: gate 4.2 blocks until N<br/>is finalized and its<br/>callback has run
-        D->>CL: [7, 8] N's verdict
+        Note over TL,CL:gate 4.2 blocks until N<br/>is finalized and its<br/>callback has run
+        D->>CL:[7, 8] N's verdict
     end
     alt N succeeded
-        CL->>CL: [8.1] publish N
-        CL->>D: [4] activate N+1
-        CL-->>TL: save N+1 returns
+        CL->>CL:[8.1] publish N
+        CL->>D:[4] activate N+1
+        CL-->>TL:save N+1 returns
     else N failed
-        CL->>CL: [8.1] callback takes<br/>N's error
-        CL-->>TL: save N+1 raises it
-        Note over TL,D: N+1 never activates. Megatron exits,<br/>and the FT launcher restarts from N-1
+        CL->>CL:[8.1] callback takes<br/>N's error
+        CL-->>TL:save N+1 raises it
+        Note over TL,D:N+1 never activates. Megatron<br/>exits,<br/>and the FT launcher restarts<br/>from N-1
     end
 ```
 
@@ -1016,36 +1002,37 @@ N-1, N and N+1 denote consecutive saves. Once save_checkpoint returns, the tenso
 ### Overlapping sessions: a new cycle while the previous one winds down
 
 ```mermaid
+%%{init: {"theme":"base","fontSize":24,"fontFamily":"Arial, sans-serif","themeVariables":{"fontSize":"24px","fontFamily":"Arial, sans-serif","primaryTextColor":"#111111","noteTextColor":"#111111"},"sequence":{"useMaxWidth":false,"actorMargin":8,"width":82,"height":58,"boxMargin":8,"boxTextMargin":7,"noteMargin":6,"messageMargin":6,"mirrorActors":false,"wrap":false,"wrapPadding":6,"actorFontSize":24,"messageFontSize":24,"noteFontSize":24},"themeCSS":"text { font-family: Arial, sans-serif !important; } text.actor, text.labelText, text.loopText, text.sectionTitle, text.text { font-size: 18.125px !important; font-weight: 600 !important; } text.noteText { font-size: 17.2188px !important; } text.messageText { font-size: 14.5px !important; }"}}%%
 sequenceDiagram
     participant FT as FT<br/>launcher
     participant R as Ranks
     box Daemons, reused across cycles
         participant SK as Session k
-        participant SK1 as Session k+1
+        participant SK1 as Session<br/>k+1
     end
 
-    R->>SK: in cycle k, save N<br/>activates S_k(N)
-    R-xFT: rank crash
-    FT->>FT: collect cycle k<br/>diagnostics
-    FT->>R: stop cycle k,<br/>start cycle k+1
-    Note over R: no callback 8.1 ran,<br/>N is not published
+    R->>SK:in cycle k, save N<br/>activates S_k(N)
+    R-xFT:rank crash
+    FT->>FT:collect cycle k<br/>diagnostics
+    FT->>R:stop cycle k,<br/>start cycle k+1
+    Note over R:no callback 8.1 ran,<br/>N is not published
     par cycle k+1 sets up
-        R->>R: load N-1
-        R->>SK1: [1, 2] attach,<br/>register
-        SK1-->>R: [3] snapshot plan
-        R->>R: train to N
+        R->>R:load N-1
+        R->>SK1:[1, 2] attach,<br/>register
+        SK1-->>R:[3] snapshot plan
+        R->>R:train to N
     and session k winds down
-        SK->>SK: S_k(N) stages<br/>6 and 7 continue
+        SK->>SK:S_k(N) stages<br/>6 and 7 continue
     end
-    R->>SK1: save N, gates<br/>4.1 and 4.2 pass
+    R->>SK1:save N, gates<br/>4.1 and 4.2 pass
     rect rgba(255,165,0,0.12)
-        SK1->>SK: cross-session gate,<br/>same output location
-        Note over R: save N blocks
-        SK-->>SK1: S_k(N) quiescent
+        SK1->>SK:cross-session gate,<br/>same output location
+        Note over R:save N blocks
+        SK-->>SK1:S_k(N) quiescent
     end
-    SK1-->>R: S_k+1(N) activates
-    Note over SK,SK1: no client is left in<br/>session k, so its verdict<br/>is only logged
-    Note over R,SK1: if a rank died before its data reached<br/>a daemon, S_k(N) never finalizes and<br/>save N blocks forever (see Open questions)
+    SK1-->>R:S_k+1(N) activates
+    Note over SK,SK1:no client is left in<br/>session k, so its verdict<br/>is only logged
+    Note over R,SK1:if a rank died before its data<br/>reached<br/>a daemon, S_k(N) never finalizes<br/>and<br/>save N blocks forever (see Open<br/>questions)
 ```
 
 Figure 8. Overlapping sessions: a new cycle while the previous one winds down
@@ -1156,108 +1143,108 @@ Figure 19. Checkpoint recovery topology
 ## Workflow: Time sequence
 
 ```mermaid
+%%{init: {"theme":"base","fontSize":24,"fontFamily":"Arial, sans-serif","themeVariables":{"fontSize":"24px","fontFamily":"Arial, sans-serif","primaryTextColor":"#111111","noteTextColor":"#111111"},"sequence":{"useMaxWidth":false,"actorMargin":8,"width":82,"height":58,"boxMargin":8,"boxTextMargin":7,"noteMargin":6,"messageMargin":6,"mirrorActors":false,"wrap":false,"wrapPadding":6,"actorFontSize":24,"messageFontSize":24,"noteFontSize":24},"themeCSS":"text { font-family: Arial, sans-serif !important; } text.actor, text.labelText, text.loopText, text.sectionTitle, text.text { font-size: 22.3517px !important; font-weight: 600 !important; } text.noteText { font-size: 21.2341px !important; } text.messageText { font-size: 17.8814px !important; }"}}%%
 sequenceDiagram
 
 box Rank-1
-participant native1
+participant native1 as native1
 end
 box Rank-0
-    participant gpu0
-    participant python0
-    participant native0
+    participant gpu0 as gpu0
+    participant python0 as python0
+    participant native0 as native0
 end
-participant Daemon0
+participant Daemon0 as Daemon0
 
-participant Daemon1
-participant DaemonN
+participant Daemon1 as Daemon1
+participant DaemonN as DaemonN
 
-python0->>python0: load-checkpoint
-python0->>+native0: register_state_dict(state_dict)
-python0->>python0: iteration
-python0->>+gpu0: forward(1)
+python0->>python0:load-checkpoint
+python0->>+native0:register_state_dict(<br/>state_dict)
+python0->>python0:iteration
+python0->>+gpu0:forward(1)
 
-native0->>+Daemon0: start
-native0->>Daemon0: activate session
-Note over Daemon0,Daemon1: network (tcp)
-Daemon1->>Daemon0: recieve_state_registry(node:1[...])
+native0->>+Daemon0:start
+native0->>Daemon0:activate session
+Note over Daemon0,Daemon1:network (tcp)
+Daemon1->>Daemon0:recieve_state_<br/>registry(node:1[...])<br/>
 
-native0->>+python0: read_scalar_state(..)
+native0->>+python0:read_scalar_state(..)<br/>
 deactivate python0
-native0->>+python0: read_blob_state(..)
+native0->>+python0:read_blob_state(..)
 deactivate python0
-native0->>+python0: read_tensor_medata(..)
+native0->>+python0:read_tensor_medata(<br/>..)
 deactivate python0
-python0->>native0: finalize(state_dict)
+python0->>native0:finalize(state_dict)
 
-python0->>gpu0: backward(1)
-python0->>gpu0: optimizer::step(1)
+python0->>gpu0:backward(1)
+python0->>gpu0:optimizer::step(1)
 
-native0->>+Daemon0: local_state_registry
-Note over native0,Daemon0: tcp
+native0->>+Daemon0:local_state_registry
+Note over native0,Daemon0:tcp
 deactivate native0
-DaemonN->>Daemon0: recieve_state_registry(node:1[...])
-Daemon0->Daemon0: Global-Plan
-Daemon0->>Daemon1: broadcast_metadata[tree]
-Daemon0->>DaemonN: broadcast_metadata[tree]
+DaemonN->>Daemon0:recieve_state_<br/>registry(node:1[...])<br/>
+Daemon0->Daemon0:Global-Plan
+Daemon0->>Daemon1:broadcast_<br/>metadata[tree]
+Daemon0->>DaemonN:broadcast_<br/>metadata[tree]
 
-Daemon0->>native0: snapshot-plan
-gpu0->>-python0: iteration:0 complete
-python0->>python0: save-checkpoint
-python0->>python0: update-state-dict
-python0->>+native0: register_state_dict(state_dict)
+Daemon0->>native0:snapshot-plan
+gpu0->>-python0:iteration:0 complete
+python0->>python0:save-checkpoint
+python0->>python0:update-state-dict
+python0->>+native0:register_state_dict(<br/>state_dict)
 
-DaemonN->>Daemon0: snapshot-0-finalized
-native0->>Daemon0: activate-snapshot
-Daemon1->>Daemon0: snapshot-0-finalized
-python0->>native0: snapshot-scalars+blobs(state_dict)
-python0->>native0: save_async()
-gpu0->>native0: snapshot-tensors
-native0-->>python0: async-complete
-native0->>Daemon0: local-snapshot
+DaemonN->>Daemon0:snapshot-0-finalized
+native0->>Daemon0:activate-snapshot
+Daemon1->>Daemon0:snapshot-0-finalized
+python0->>native0:snapshot-scalars+blo<br/>bs(state_dict)
+python0->>native0:save_async()
+gpu0->>native0:snapshot-tensors
+native0-->>python0:async-complete
+native0->>Daemon0:local-snapshot
 deactivate native0
-Note over native0,Daemon0: shared_memory
+Note over native0,Daemon0:shared_memory
 
-Daemon0->>Daemon0: write_ckpt_data_file
-Daemon0->>Daemon0: write_ckpt_index_file
-Daemon0->>Daemon1: broadcast: snapshot-0-complete
-Daemon0->>DaemonN: broadcast: snapshot-0-complete
+Daemon0->>Daemon0:write_ckpt_data_file
+Daemon0->>Daemon0:write_ckpt_index_<br/>file
+Daemon0->>Daemon1:broadcast: snapshot-<br/>0-complete
+Daemon0->>DaemonN:broadcast: snapshot-<br/>0-complete
 deactivate Daemon0
 
 activate python0
 
 
 deactivate python0
-Daemon0->>DaemonN: relay_metadata(node:1[...])
+Daemon0->>DaemonN:relay_metadata(<br/>node:1[...])
 
 
 
-python0->>+gpu0: forward(1)
-python0->>gpu0: backward(1)
-python0->>gpu0: optimizer::step(1)
+python0->>+gpu0:forward(1)
+python0->>gpu0:backward(1)
+python0->>gpu0:optimizer::step(1)
 
-Daemon0->>Daemon1: broadcast_metadata[tree]
-Daemon0->>DaemonN: broadcast_metadata[tree]
+Daemon0->>Daemon1:broadcast_<br/>metadata[tree]
+Daemon0->>DaemonN:broadcast_<br/>metadata[tree]
 
-native0<<-->>+gpu0: read_tensor_data()
-python0->>gpu0: synchronize(1)
+native0<<-->>+gpu0:read_tensor_data()
+python0->>gpu0:synchronize(1)
 deactivate Daemon0
-native0->>+Daemon0: send_tensor_data[tree]
-native0<<-->>gpu0: read_tensor_data()
+native0->>+Daemon0:send_tensor_<br/>data[tree]
+native0<<-->>gpu0:read_tensor_data()
 deactivate gpu0
-native0->>Daemon0: send_tensor_data[tree]
-native0-->>gpu0: optimizer_raise_event()
-native0->>Daemon0: finalize_checkpoint()
-Daemon0->Daemon0: Serialize
-Daemon0->>Daemon1: broadcast_notify_checkpoint[tree]
-Daemon0->>DaemonN: broadcast_notify_checkpoint[tree]
-Daemon0-->>-native0: on_checkpoint_complete()
-native0-->>python0: on_checkpoint_complete()
+native0->>Daemon0:send_tensor_<br/>data[tree]
+native0-->>gpu0:optimizer_raise_<br/>event()
+native0->>Daemon0:finalize_checkpoint()<br/>
+Daemon0->Daemon0:Serialize
+Daemon0->>Daemon1:broadcast_notify_<br/>checkpoint[tree]
+Daemon0->>DaemonN:broadcast_notify_<br/>checkpoint[tree]
+Daemon0-->>-native0:on_checkpoint_<br/>complete()
+native0-->>python0:on_checkpoint_<br/>complete()
 
-gpu0->>gpu0: optimizer:start
-gpu0-->>-python0: iteration:1 complete
+gpu0->>gpu0:optimizer:start
+gpu0-->>-python0:iteration:1 complete
 
 activate Daemon0
-
 ```
 
 Figure 20. Workflow: Time sequence
