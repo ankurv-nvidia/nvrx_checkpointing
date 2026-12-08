@@ -30,7 +30,7 @@
 
 # Design Overview
 
-The two figures follow one async save on rank 0, showing where each step runs and which network carries it: first in nvrx-python, as Megatron-LM runs it with `--async-save --use-persistent-ckpt-worker --ckpt-assume-constant-structure`, then in this design.
+The following diagrams show some of the high level overview of the
 
 ```mermaid
 block-beta
