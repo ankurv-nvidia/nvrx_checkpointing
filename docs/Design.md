@@ -5,13 +5,10 @@
 - Speed-of-Light Recovery
   - Enable the fastest path of recovery for happy-path scenarios without sacrificing recovery for other types of failures (no trade-offs)
     For eg:
-    - Recovery can be catagorized into:
+    - Recovery can be categorized into:
       - Transient: No HW resource swaps needed
       - Catastrophic : Requires recovering with a new set of GPU/Host nodes
-    - Transient/Catastrophic jobs can be further categorized into
-      - Low resource utilization
-      - High resource utilization
-    - The goal involves either auto-detecting and provding hooks for the user to select the appropriate mechanism that provides the SOL path given the resource constraints.
+    - Multiple options to choose from as applicable depending on scale and cluster configurations.
   - Minimizing and efficient utilization of resources
   - Fine-Grained synchronization support
 
