@@ -253,55 +253,71 @@ This can often lead to the checkpointing module surfacing errors that could be t
   - Better construction and more meaninful errors around collisions, duplications etc
 - Future work: Capture Full fidelity tensor layout (sharding + replication) information.
 
+The examples use the Python-facing C++ API exposed by `bindings.cpp`.
+
 ```python
-# First Registration
-# Happens after the load-checkpoint call
-root = nvrx_checkpointing.checkpoint.model_state.create_root()
+from nvrx_checkpointing import checkpoint
+
+root = checkpoint.model_state.create_root(
+    session_id, rank, world_size, peers,
+    ranks_per_peer=0, peers_per_node=1,
+)
 root.register_state_dict(state_dict)
-# Intended to signify that the state-dictionary structure wont change
 root.finalize_registry()
-# Finalize also warms up the SHMem-Queue and initiates a sync across all the ranks to infer the dedup-ing of replicated tensors.
-
-...
-
-# Update State-dictionary
-
-# Happens as part of save_checkpoint
-# Captures the blobs and update the scalar values synchronously
-# Tensors are captured asynchronously
-root.register_state_dict(state_dict)
+root.wait_for_async_completion()
 ```
+
+`register_state_dict()` creates a native clone of the state dictionary. Tensor
+entries retain metadata and references for later capture.
+
+`finalize_registry()` is currently required before saving, but this explicit
+step may go away soon.
+
+Subsequent `register_state_dict()` calls refresh values and snapshot blobs and
+scalars. This work is queued; `wait_for_async_completion()` waits for it to
+finish.
 
 ## Save Checkpoint: Megatron
 
+Combined high-level flow of `save_checkpoint()` and
+`save_state_dict_checkpoint()` in `megatron/save.py`. State preparation, cached
+writer/executor setup, and the finalizer body are abbreviated.
+
 ```python
-# args compatible with save_checkpoint fn
-def _save_checkpoint_impl(save_args: SaveCheckpointArgs, started_at_ns: int) -> None:
-  # Wait for previous checkpoint to complete
+maybe_finalize_async_save(blocking=True)
+
+state_dict = generate_state_dict(...)
+maybe_save_dataloader_state(...)
+captured = ...  # Preprocessed shards and serialized common state.
+
+root = writer.root
+root.register_state_dict(captured)
+
+if writer.snapshot_id is None:
+    root.finalize_registry()
+    root.wait_for_async_completion()
+
+writer.snapshot_id = iteration
+root.save_async(iteration, checkpoint_dir)
+root.wait_for_async_completion()
+
+future = _executor.submit(
+    checkpoint.wait_for_ckpt_finalize, root.session_id, iteration
+)
+_pending = _PendingSave(future)
+
+if args.async_save:
+    _pending.add_finalize_fn(finalize_fn)
+else:
     maybe_finalize_async_save(blocking=True)
-
-  # update rng-state-blobs and hyper-parameters in state-dict
-
-  # register state-dictionary and capture blobs + scalars
-  root = register_state_dict(state_dict, iteration)
-
-  # async scalar, blob capture + async snapshot (tensor) capture and durability
-  root.save_async(iteration, checkpoint_dir)
-
-  # wait for scalar, blob capture to complete. Tensor snapshot continues ...
-  root.wait_for_deferred_save()
-
-  # For sync-checkpointing. Wait for everything to complete
-  if not getattr(args, "async_save", False):
-      checkpoint.wait_for_ckpt_finalize(_SESSION_ID, iteration)
-      finalize_fn()
-
-  # For async checkpointing. oncomplete finalize-fn
-  else:
-      future = _get_executor().submit(checkpoint.wait_for_ckpt_finalize, _SESSION_ID, iteration)
-      _pending = _PendingSave(future, finalize_fn)
-
+    finalize_fn()
 ```
+
+`wait_for_async_completion()` finishes queued registration, capture, and
+transfer, including tensor D2H. `wait_for_ckpt_finalize()` waits for storage
+completion. Asynchronous saves wait for storage in the background; Megatron
+polls or drains the queue to run finalizers. The finalizer publishes the
+latest-checkpoint tracker on rank zero.
 
 ## Load Checkpoint (TBD)
 
