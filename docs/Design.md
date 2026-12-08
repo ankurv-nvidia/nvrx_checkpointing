@@ -270,9 +270,9 @@ root = checkpoint.model_state.create_root(
     session_id, rank, world_size, peers,
     ranks_per_peer=0, peers_per_node=1,
 )
-root.register_state_dict(state_dict)
-root.finalize_registry()
-root.wait_for_async_completion()
+root.register_state_dict(state_dict)  # Queues native state cloning.
+root.finalize_registry()  # Queues planning and shared-memory setup.
+root.wait_for_async_completion()  # Waits for registration and planning.
 ```
 
 `register_state_dict()` creates a native clone of the state dictionary. Tensor entries retain metadata and references for later capture.
@@ -286,33 +286,33 @@ Subsequent `register_state_dict()` calls refresh values and snapshot blobs and s
 Combined high-level flow of `save_checkpoint()` and `save_state_dict_checkpoint()` in `megatron/save.py`. State preparation, cached writer/executor setup, and the finalizer body are abbreviated.
 
 ```python
-maybe_finalize_async_save(blocking=True)
+maybe_finalize_async_save(blocking=True)  # Finishes the previous save.
 
 state_dict = generate_state_dict(...)
 maybe_save_dataloader_state(...)
 captured = ...  # Preprocessed shards and serialized common state.
 
 root = writer.root
-root.register_state_dict(captured)
+root.register_state_dict(captured)  # Queues current-state refresh.
 
-if writer.snapshot_id is None:
+if writer.snapshot_id is None:  # Initializes planning on the first save.
     root.finalize_registry()
     root.wait_for_async_completion()
 
 writer.snapshot_id = iteration
-root.save_async(iteration, checkpoint_dir)
-root.wait_for_async_completion()
+root.save_async(iteration, checkpoint_dir)  # Queues payload capture.
+root.wait_for_async_completion()  # Waits for tensor D2H and submission.
 
 future = _executor.submit(
     checkpoint.wait_for_ckpt_finalize, root.session_id, iteration
-)
+)  # Waits for storage completion in the background.
 _pending = _PendingSave(future)
 
 if args.async_save:
-    _pending.add_finalize_fn(finalize_fn)
+    _pending.add_finalize_fn(finalize_fn)  # Publishes on a later poll.
 else:
-    maybe_finalize_async_save(blocking=True)
-    finalize_fn()
+    maybe_finalize_async_save(blocking=True)  # Waits for storage.
+    finalize_fn()  # Publishes the tracker on rank zero.
 ```
 
 `wait_for_async_completion()` finishes queued registration, capture, and transfer, including tensor D2H. `wait_for_ckpt_finalize()` waits for storage completion. Asynchronous saves wait for storage in the background; Megatron polls or drains the queue to run finalizers. The finalizer publishes the latest-checkpoint tracker on rank zero.
