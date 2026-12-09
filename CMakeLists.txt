@@ -413,7 +413,7 @@ if (BUILD_TESTING)
 endif()
 
 if (PHOENIX_BUILD_WHEEL AND PHOENIX_BUILD_PYTHON_BINDINGS)
-    pip_install("git+https://github.com/ankurvdev/cmake-pywhl.git@a991fdbc4f0c5dafe192d6f100c0e74bcfc19e8a")
+    pip_install("cmake-pywhl>=0.0.7")
     execute_process(
         COMMAND "${Python3_EXECUTABLE}" -c "import cmake_pywhl.build,pathlib; print(pathlib.Path(cmake_pywhl.build.__file__).parent)"
         OUTPUT_VARIABLE PyWhl_DIR

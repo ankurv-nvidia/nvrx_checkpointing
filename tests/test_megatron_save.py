@@ -15,6 +15,7 @@ import threading
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
@@ -53,8 +54,15 @@ def save(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType]:
         get_checkpoint_tracker_filename=lambda *_args, **_kwargs: "tracker",
         get_rng_state=lambda *_args, **_kwargs: {},
         maybe_save_dataloader_state=lambda *_args, **_kwargs: None,
+        project_checkpoint_policy=lambda args, checkpoint, **overrides: SimpleNamespace(**{**vars(args), **vars(checkpoint), **overrides}),
     )
-    global_vars = _module("megatron.training.global_vars", get_args=SimpleNamespace)
+    run_config = SimpleNamespace(checkpoint=SimpleNamespace(verify_integrity=False))
+    global_vars = _module(
+        "megatron.training.global_vars",
+        get_args=SimpleNamespace,
+        get_run_config=lambda: run_config,
+        get_train_state=lambda: None,
+    )
     training_utils = _module("megatron.training.utils", print_rank_0=lambda _message: None)
     core = _module(
         "megatron.core",
@@ -441,7 +449,8 @@ def test_retention_waits_for_successful_durable_completion(
     waits: list[tuple[Callable[..., None], tuple[object, ...]]] = []
     retention.args.async_save = async_save
     retention.args.use_distributed_optimizer = False
-    save_args = _save_args(save, 120, object(), None, None, 0)
+    callbacks = []
+    save_args = _save_args(save, 120, object(), None, None, 0, on_saved=lambda: callbacks.append(retention.tracker.read_text()))
 
     class Root:
         startedAt = 0  # noqa: N815
@@ -489,10 +498,12 @@ def test_retention_waits_for_successful_durable_completion(
     retention.wait()
 
     if failure:
+        assert callbacks == []
         assert retention.tracker.read_text() == "100"
         assert retention.checkpoint(retention.args.save, 100).is_dir()
         assert retention.deleted == []
     else:
+        assert callbacks == ["120"]
         assert retention.tracker.read_text() == "120"
         assert not retention.checkpoint(retention.args.save, 100).exists()
         assert retention.deleted == [(100, "120", True)]
@@ -541,6 +552,40 @@ def test_save_checkpoint_diagnoses_errors_inside_telemetry(save: ModuleType, mon
         ("log", "Error saving checkpoint at iteration 125: state generation failed"),
         ("end", "nvrx.checkpoint.save"),
     ]
+
+
+@pytest.mark.parametrize("rank", [0, 4])
+def test_save_callback_runs_after_publication_on_every_rank(
+    save: ModuleType,
+    retention: SimpleNamespace,
+    rank: int,
+) -> None:
+    retention.args.rank = rank
+    callbacks = []
+
+    _save_iteration(save, 120, on_saved=lambda: callbacks.append(retention.tracker.read_text()))
+    retention.wait()
+
+    assert callbacks == ["120" if rank == 0 else "100"]
+
+
+def test_save_writes_to_the_requested_directory(
+    save: ModuleType,
+    retention: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    converted = tmp_path / "converted"
+    converted.mkdir()
+    directories = []
+    monkeypatch.setattr(save, "save_state_dict_checkpoint", lambda _state, directory, *_args, **_kwargs: directories.append(directory))
+    monkeypatch.setattr(save, "get_checkpoint_tracker_filename", lambda directory: Path(directory) / retention.tracker.name)
+
+    _save_iteration(save, 120, output_directory=converted)
+
+    assert directories == [converted / "iter_0000120"]
+    assert (converted / retention.tracker.name).read_text() == "120"
+    assert retention.tracker.read_text() == "100"
 
 
 def test_checkpoint_span_preserves_names_and_attributes(save: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -728,6 +773,56 @@ def test_async_finalize_publishes_inside_its_iteration_span(
 
 
 @pytest.mark.parametrize("async_save", [False, True])
+def test_save_publishes_training_state_after_durability(
+    save: ModuleType,
+    retention: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    async_save: bool,
+) -> None:
+    @dataclass
+    class TrainState:
+        iteration: int = 35
+        consumed_train_samples: int = 216
+        num_floating_point_operations_so_far: int = 20
+        release: bool = True
+
+        def state_dict(self) -> dict:
+            return dict(vars(self))
+
+    state = TrainState()
+    files = [retention.checkpoint(retention.args.save, 120) / "train_state.pt", retention.args.save / "latest_train_state.pt"]
+    durability: Future[None] = Future()
+
+    def stage(*_args: object, async_save: bool, **_kwargs: object) -> object | None:
+        assert not any(path.exists() for path in files)
+        if not async_save:
+            return None
+        save._pending = save._PendingSave(durability)
+        return save._pending
+
+    retention.args.async_save = async_save
+    monkeypatch.setattr(save.global_vars, "get_train_state", lambda: state)
+    monkeypatch.setattr(save, "save_state_dict_checkpoint", stage)
+    monkeypatch.setattr(
+        save.checkpointing_module,
+        "get_checkpoint_train_state_filename",
+        lambda directory, prefix=None: Path(directory) / ("latest_train_state.pt" if prefix else "train_state.pt"),
+        raising=False,
+    )
+
+    save.save_checkpoint(_save_args(save, 120, object(), None, None, 50))
+
+    assert state == TrainState()
+    if async_save:
+        assert not any(path.exists() for path in files)
+        state.consumed_train_samples += 32
+        durability.set_result(None)
+        save.maybe_finalize_async_save(blocking=True)
+    expected = {"iteration": 120, "consumed_train_samples": 216, "num_floating_point_operations_so_far": 50, "release": False}
+    assert [torch.load(path) for path in files] == [expected, expected]
+
+
+@pytest.mark.parametrize("async_save", [False, True])
 @pytest.mark.parametrize("failure", ["checkpoint shard write failed: Input/output error", "checkpoint finalize timed out"])
 def test_finalize_failure_preserves_tracker_and_prevents_success(
     save: ModuleType,
@@ -803,7 +898,6 @@ def test_finalize_failure_preserves_tracker_and_prevents_success(
     ("dp_gtp_remat_group", "expected_dp_group"),
     [("dp-gtp-remat", "dp-gtp-remat"), (None, "dp")],
 )
-@pytest.mark.parametrize("supports_cp_group", [True, False])
 @pytest.mark.parametrize("initialized", [False, True])
 def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913, PLR0917
     save: ModuleType,
@@ -811,7 +905,6 @@ def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913,
     tmp_path: Path,
     dp_gtp_remat_group: str | None,
     expected_dp_group: str,
-    supports_cp_group: bool,
     initialized: bool,
 ) -> None:
     events: list[object] = []
@@ -841,18 +934,6 @@ def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913,
         groups = {"tp_group": tp_group, "pp_group": pp_group, "dp_group": dp_group, "cp_group": cp_group}
         events.append(("dataloader_state", iterator, iteration, save_path, groups))
 
-    def legacy_dataloader_state(  # noqa: PLR0913
-        iterator: object,
-        iteration: int,
-        save_path: object,
-        *,
-        tp_group: object = None,
-        pp_group: object = None,
-        dp_group: object = None,
-    ) -> None:
-        groups = {"tp_group": tp_group, "pp_group": pp_group, "dp_group": dp_group}
-        events.append(("dataloader_state", iterator, iteration, save_path, groups))
-
     args = SimpleNamespace(rank=0, use_distributed_optimizer=False, async_save=False, save=tmp_path, dataloader_save=tmp_path)
     save_args = _save_args(
         save,
@@ -873,8 +954,7 @@ def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913,
     monkeypatch.setattr(save, "get_rerun_state_machine", lambda: SimpleNamespace(state_dict=lambda **_kwargs: {}))
     monkeypatch.setattr(save, "generate_state_dict", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(save, "get_checkpoint_name", lambda *_args, **_kwargs: tmp_path / "iter_0000020")
-    dataloader_state = current_dataloader_state if supports_cp_group else legacy_dataloader_state
-    monkeypatch.setattr(save, "maybe_save_dataloader_state", dataloader_state)
+    monkeypatch.setattr(save, "maybe_save_dataloader_state", current_dataloader_state)
     root = Root()
 
     root.session_id = 123
@@ -901,9 +981,7 @@ def test_dataloader_state_is_saved_before_snapshot_submission(  # noqa: PLR0913,
 
     save.save_checkpoint(save_args)
 
-    expected_groups = {"tp_group": "tp", "pp_group": "pp", "dp_group": expected_dp_group}
-    if supports_cp_group:
-        expected_groups["cp_group"] = "cp"
+    expected_groups = {"tp_group": "tp", "pp_group": "pp", "dp_group": expected_dp_group, "cp_group": "cp"}
     assert events == [
         (
             "dataloader_state",
@@ -1026,7 +1104,7 @@ def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_ap
     tmp_path: Path,
     async_save: bool,
 ) -> None:
-    args = SimpleNamespace(rank=0, save=tmp_path, use_distributed_optimizer=False, async_save=async_save)
+    args = SimpleNamespace(rank=0, save=tmp_path, use_distributed_optimizer=False, async_save=async_save, verify_integrity=False)
     save_args = _save_args(save, 40, object(), "optimizer", "scheduler", 99, train_data_iterator="loader")
     rng = {"cpu": "rng state"}
     rerun = {"counter": "rerun state"}
@@ -1044,7 +1122,7 @@ def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_ap
         assert state is payload
         assert directory == tmp_path / "iter_0000040"
         assert snapshot_id == save_args.iteration
-        assert kwargs == {"async_save": async_save}
+        assert kwargs == {"async_save": async_save, "verify_integrity": False}
         events.append("shared API")
         if async_save:
             save._pending = request = save._PendingSave(future)
@@ -1113,8 +1191,9 @@ def test_legacy_save_completes_omitted_runtime_state_after_loader_sidecar(
 
     iteration = 8
 
-    def save_state(state: dict, _directory: Path, snapshot_id: int, *, async_save: bool) -> None:
+    def save_state(state: dict, _directory: Path, snapshot_id: int, *, async_save: bool, verify_integrity: bool) -> None:
         assert not async_save
+        assert not verify_integrity
         assert snapshot_id == iteration
         captured.append(state)
         events.append("shared API")

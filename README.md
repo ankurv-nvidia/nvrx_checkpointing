@@ -16,7 +16,7 @@ The aarch64 wheel targets Grace (Neoverse V2) CPUs, as in GB200 and GB300
 systems.
 
 Use the public Megatron-LM checkout pinned by this repository
-(`16251ac1221f4814cd39350def05cefa3c36734a`) and make sure the
+(`c7601db20cc4b4721f9cac67396da4b46ebb6152`) and make sure the
 `nvrx_checkpointing` package is installed in the training container on every
 node.
 

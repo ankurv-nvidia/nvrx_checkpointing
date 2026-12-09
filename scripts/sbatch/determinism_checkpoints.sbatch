@@ -43,7 +43,7 @@ set -Eeuo pipefail
 : "${MEGATRON_ROOT:?set MEGATRON_ROOT to a Megatron-LM checkout}"
 : "${ENROOT_IMAGE:?set ENROOT_IMAGE to an image containing Megatron-LM dependencies}"
 : "${RUN_TAG:=det-cudagraph-${SLURM_JOB_ID}}"
-: "${MEGATRON_COMMIT:=16251ac1221f4814cd39350def05cefa3c36734a}"
+: "${MEGATRON_COMMIT:=c7601db20cc4b4721f9cac67396da4b46ebb6152}"
 : "${GPUS_PER_NODE:=4}"
 : "${SAVE_INTERVAL:=250}"
 : "${CHECKPOINTS:=3}"

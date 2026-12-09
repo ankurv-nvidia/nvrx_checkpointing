@@ -4,12 +4,11 @@
 
 from __future__ import annotations
 
-import inspect
 import io
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
@@ -23,8 +22,8 @@ from megatron.core.msc_utils import maybe_msc
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.utils import unwrap_model
 from megatron.training import checkpointing as checkpointing_module
+from megatron.training import global_vars
 from megatron.training.checkpointing import (
-    _build_sharded_state_dict_metadata,
     generate_state_dict,
     get_checkpoint_name,
     get_checkpoint_tracker_filename,
@@ -39,6 +38,7 @@ from ..ckpt_diag import diagnose_checkpoint_server_failure  # noqa: TID252
 from ..peers import detect_peers  # noqa: TID252
 from ..quantized_snapshot import preserve_quantized_tensors  # noqa: TID252
 from ..telemetry import assert_cuda_memory_unchanged, managed_span  # noqa: TID252
+from .imported import _build_sharded_state_dict_metadata
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -78,6 +78,9 @@ class SaveCheckpointArgs:
     dp_gtp_remat_group: object | None = None
     cp_group: object | None = None
     rng_state_key_prefix: str = ""
+    output_directory: str | None = None
+    verify_integrity: bool | None = None
+    on_saved: Callable[[], None] | None = None
 
 
 @dataclass
@@ -94,7 +97,7 @@ _executor: ThreadPoolExecutor | None = None
 
 
 def _wrap_load_checkpoint(load_checkpoint: Callable) -> Callable:
-    """Preserve quantized state while Megatron builds its load templates."""
+    """Preserve quantized state and read uncached metadata while Megatron loads."""
 
     @wraps(load_checkpoint)
     def wrapped(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
@@ -228,7 +231,11 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
         try:
             with assert_cuda_memory_unchanged(span):
                 iteration = save_args.iteration
-                args = get_args()
+                args = checkpointing_module.project_checkpoint_policy(
+                    get_args(),
+                    global_vars.get_run_config().checkpoint,
+                    **({} if save_args.output_directory is None else {"save": save_args.output_directory}),
+                )
                 rank = args.rank
                 with _checkpoint_span("nvrx.checkpoint.prepare", iteration):
                     with _checkpoint_span("nvrx.checkpoint.wait_previous", iteration):
@@ -247,7 +254,7 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                             print_rank_0(f"Took {wait_milliseconds:.3f} ms")
 
                     with _checkpoint_span("megatron.checkpoint.save.state_dict", iteration):
-                        metadata = _build_sharded_state_dict_metadata(args, dp_cp_group=save_args.dp_cp_group)
+                        metadata = _build_sharded_state_dict_metadata(dp_cp_group=save_args.dp_cp_group, ckpt_format="torch_dist")
                         if args.use_distributed_optimizer:
                             print_rank_0(
                                 f"Storing distributed optimizer sharded state of type {metadata['distrib_optim_sharding_type']}",
@@ -275,10 +282,21 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                                 optim_sd_kwargs={"metadata": metadata},
                                 model_sd_kwargs={"metadata": metadata},
                                 rerun_state=rerun_state,
+                                ckpt_format="torch_dist",
+                                save=args.save,
+                                verify_integrity=args.verify_integrity,
                             )
                         state_dict["num_floating_point_operations_so_far"] = save_args.num_floating_point_operations_so_far
+                        train_state = None
                         if rank == 0:
                             state_dict[_CONTENT_METADATA_KEY] = {key: value for key, value in metadata.items() if key != "dp_cp_group"}
+                            if (state := global_vars.get_train_state()) is not None:
+                                train_state = replace(
+                                    state,
+                                    iteration=iteration,
+                                    num_floating_point_operations_so_far=save_args.num_floating_point_operations_so_far,
+                                    release=False,
+                                ).state_dict()
 
                         # Native checkpoints always use the torch_dist format.
                         print_rank_0(
@@ -289,25 +307,23 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                 with _checkpoint_span("megatron.checkpoint.save.io_write", iteration):
                     # Loader state lands before snapshot submission, so the tracker never names an iteration without it.
                     with _checkpoint_span("megatron.checkpoint.save.dataloader_state", iteration):
-                        groups = {
-                            "tp_group": save_args.tp_group,
-                            "pp_group": save_args.pp_group,
-                            "dp_group": save_args.dp_gtp_remat_group if save_args.dp_gtp_remat_group is not None else save_args.dp_group,
-                            "cp_group": save_args.cp_group,
-                        }
-                        parameters = inspect.signature(maybe_save_dataloader_state).parameters
-                        if not any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
-                            groups = {name: group for name, group in groups.items() if name in parameters}
                         maybe_save_dataloader_state(
                             save_args.train_data_iterator,
                             save_args.iteration,
                             getattr(args, "dataloader_save", None),
-                            **groups,
+                            tp_group=save_args.tp_group,
+                            pp_group=save_args.pp_group,
+                            dp_group=save_args.dp_gtp_remat_group if save_args.dp_gtp_remat_group is not None else save_args.dp_group,
+                            cp_group=save_args.cp_group,
                         )
 
                     def finalize_fn() -> None:
                         with _checkpoint_span("nvrx.checkpoint.finalize", iteration):
                             if rank == 0:
+                                if train_state is not None:
+                                    train_state_filename = checkpointing_module.get_checkpoint_train_state_filename
+                                    torch.save(train_state, train_state_filename(str(checkpoint_dir)))
+                                    torch.save(train_state, train_state_filename(args.save, prefix="latest"))
                                 tracker = get_checkpoint_tracker_filename(args.save)
                                 retain_interval = getattr(args, "save_retain_interval", None)
                                 previous_iteration = 0
@@ -342,6 +358,8 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                             print_rank_0(
                                 f"  [{_timestamp()}] successfully saved checkpoint from iteration {iteration:7d} to {args.save}",
                             )
+                            if save_args.on_saved is not None:
+                                save_args.on_saved()
 
                     with _checkpoint_span("nvrx.checkpoint.save_state_dict", iteration):
                         needs_rng = _RNG_STATE_KEY not in state_dict and not getattr(args, "no_save_rng", False)
@@ -364,6 +382,7 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                             checkpoint_dir,
                             iteration,
                             async_save=getattr(args, "async_save", False),
+                            verify_integrity=getattr(args, "verify_integrity", False),
                         )
                     if request is None:
                         finalize_fn()
