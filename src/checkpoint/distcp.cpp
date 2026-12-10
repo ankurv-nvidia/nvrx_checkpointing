@@ -938,6 +938,7 @@ static std::string_view ScalarTypeName(StateNode::Scalar const& scalar)
     if (Primitives64Bit::Type::IsUnsigned(type)) { return "uint64"; }
     if (Primitives64Bit::Type::IsSigned(type)) { return "int64"; }
     if (Primitives64Bit::Type::IsFloat(type)) { return "float64"; }
+    if (type == Primitives64Bit::Type::Unknown()) { return "none"; }
     throw std::runtime_error("distcp: unsupported scalar type");
 }
 
@@ -1033,10 +1034,7 @@ static std::array<char, sizeof(uint64_t)> EncodeScalar(StateNode::Scalar const& 
     if (Primitives64Bit::Type::IsFloat(type)) { bits = std::bit_cast<uint64_t>(scalar.Cast<double>()); }
     else if (Primitives64Bit::Type::IsSigned(type)) { bits = std::bit_cast<uint64_t>(scalar.Cast<int64_t>()); }
     else if (Primitives64Bit::Type::IsUnsigned(type) || Primitives64Bit::Type::IsBoolean(type)) { bits = scalar.Cast<uint64_t>(); }
-    else
-    {
-        throw std::runtime_error("distcp: unsupported scalar type");
-    }
+    else if (type != Primitives64Bit::Type::Unknown()) { throw std::runtime_error("distcp: unsupported scalar type"); }
     return std::bit_cast<std::array<char, sizeof(bits)>>(bits);
 }
 
@@ -1288,22 +1286,9 @@ void WriteMetadata(std::filesystem::path const&                     ckptDir,
     FinishOutputFile(output, filepath);
 
     // The format marker makes the directory loadable as a torch_dist checkpoint.
-    static constexpr std::string_view ConfigJson      = R"({"sharded_backend": "torch_dist", "sharded_backend_version": 1})";
-    auto const                        configPath      = ckptDir / "metadata.json";
-    bool                              hasNativeSchema = false;
-    snapshotRegistry.WalkNodes([&](StateNode const& node) {
-        constexpr std::string_view Prefix = "__nvrx_native_state_rank_";
-        constexpr std::string_view Suffix = "__";
-        auto const                 name   = std::string_view(node.name);
-        if (node.parent != StateNode::Handle::Root || node.GetType() != StateNode::Type::DynamicSizeBlob || !name.starts_with(Prefix)
-            || !name.ends_with(Suffix) || name.size() <= Prefix.size() + Suffix.size())
-        {
-            return;
-        }
-        auto const rank = name.substr(Prefix.size(), name.size() - Prefix.size() - Suffix.size());
-        if (std::ranges::all_of(rank, [](char digit) { return digit >= '0' && digit <= '9'; })) { hasNativeSchema = true; }
-    });
-    if (hasNativeSchema)
+    static constexpr std::string_view ConfigJson = R"({"sharded_backend": "torch_dist", "sharded_backend_version": 1})";
+    auto const                        configPath = ckptDir / "metadata.json";
+    if (snapshotRegistry.FindNodeByFQN("common_state/shard_0_1") == StateNode::Handle::Invalid)
     {
         std::filesystem::remove(configPath);
         return;
@@ -1906,26 +1891,6 @@ static ByteStorage ReadTensorArchive(ByteStorage const& bytes, Tensor::DimRange 
     }
 }
 
-static StateNode& LoadedNode(StateTree& registry LFTBND, std::string_view path)
-{
-    auto   parent = StateNode::Handle::Root;
-    size_t start{};
-    for (;;)
-    {
-        auto const separator = path.find('.', start);
-        auto const name      = path.substr(start, separator == std::string_view::npos ? path.size() - start : separator - start);
-        if (name.empty()) { throw std::runtime_error("distcp: empty checkpoint address component"); }
-        auto [found, handle] = registry.FindChildNodeIfExists(parent, name);
-        if (!found) { handle = registry.AddChild(parent, name).handle; }
-        auto& node = registry.GetNode(handle);
-        if (separator == std::string_view::npos) { return node; }
-        if (node.GetType() == StateNode::Type::Invalid) { node.data = StateNode::Dict{}; }
-        if (node.GetType() != StateNode::Type::Dict) { throw std::runtime_error("distcp: overlapping checkpoint addresses"); }
-        parent = handle;
-        start  = separator + 1;
-    }
-}
-
 static uint64_t CopyIntersection(ByteStorage const&      source,
                                  Tensor::DimRange const& sourceRanges,
                                  ByteStorage&            target,
@@ -2013,70 +1978,70 @@ std::vector<ByteStorage> ReadCheckpoint(std::filesystem::path const& ckptDir, St
     {
         if (!entries.emplace(MetadataText(key), value).second) { throw std::runtime_error("distcp: duplicate checkpoint key"); }
     }
-    std::vector<std::pair<std::string, DTensor>> requests;
-    localRegistry.WalkNodes([&](StateNode const& node) {
-        if (node.GetType() == StateNode::Type::DTensor)
-        {
-            requests.emplace_back(localRegistry.GetNodeId(node.handle), std::get<DTensor>(node.data));
-        }
-    });
     std::vector<ByteStorage> buffers;
-    for (auto const& [fqn, definition] : entries)
-    {
-        if (definition->text != std::string(KMetadataModule) + ".BytesStorageMetadata") { continue; }
-        auto const location = storage.find({fqn, {}});
-        if (location == storage.end()) { throw std::runtime_error(fmt::format("distcp: missing byte storage for '{}'", fqn)); }
-        auto       bytes      = ReadFileRange(ckptDir, location->second);
-        auto const scalarType = Field(definition, "nvrx_scalar_type", false);
-        if (scalarType)
-        {
-            if (bytes.size != sizeof(uint64_t)) { throw std::runtime_error("distcp: scalar payload contains exactly eight bytes"); }
-            uint64_t raw{};
-            std::memcpy(&raw, bytes.data, sizeof(raw));
-            auto const&       type = MetadataText(scalarType);
-            StateNode::Scalar scalar;
-            if (type == "int64") { scalar = StateNode::Scalar(std::bit_cast<int64_t>(raw)); }
-            else if (type == "uint64") { scalar = StateNode::Scalar(raw); }
-            else if (type == "float64") { scalar = StateNode::Scalar(std::bit_cast<double>(raw)); }
-            else if (type == "bool" && raw <= 1) { scalar = StateNode::Scalar(raw != 0); }
-            else
-            {
-                throw std::runtime_error("distcp: invalid checkpoint scalar datatype or value");
-            }
-            scalar.replicas                     = {localRegistry.GlobalRank()};
-            LoadedNode(localRegistry, fqn).data = std::move(scalar);
-        }
-        else
-        {
-            LoadedNode(localRegistry, fqn).data = StateNode::DynamicSizeBlob{
-                .replicas = {localRegistry.GlobalRank()}, .handle = reinterpret_cast<uint64_t>(bytes.data), .storageSize = bytes.size};
-            buffers.push_back(std::move(bytes));
-        }
-    }
-    for (auto const& [fqn, request] : requests)
-    {
+    localRegistry.WalkNodes([&](StateNode& node) {
+        if (node.GetType() == StateNode::Type::Dict) { return; }
+        auto const fqn   = localRegistry.GetNodeId(node.handle);
         auto const entry = entries.find(fqn);
         if (entry == entries.end())
         {
-            if (!allowPartialLoad) { throw std::runtime_error(fmt::format("distcp: missing checkpoint tensor '{}'", fqn)); }
-            LoadedNode(localRegistry, fqn).data = std::monostate{};
-            continue;
+            if (!allowPartialLoad)
+            {
+                throw std::runtime_error(fmt::format(
+                    "distcp: missing checkpoint {} '{}'", node.GetType() == StateNode::Type::DTensor ? "tensor" : "value", fqn));
+            }
+            node.data = std::monostate{};
+            return;
         }
-        if (entry->second->text == std::string(KMetadataModule) + ".BytesStorageMetadata") { continue; }
+        if (entry->second->text == std::string(KMetadataModule) + ".BytesStorageMetadata")
+        {
+            auto const location = storage.find({fqn, {}});
+            if (location == storage.end()) { throw std::runtime_error(fmt::format("distcp: missing byte storage for '{}'", fqn)); }
+            auto       bytes      = ReadFileRange(ckptDir, location->second);
+            auto const scalarType = Field(entry->second, "nvrx_scalar_type", false);
+            if (scalarType)
+            {
+                if (bytes.size != sizeof(uint64_t)) { throw std::runtime_error("distcp: scalar payload contains exactly eight bytes"); }
+                uint64_t raw{};
+                std::memcpy(&raw, bytes.data, sizeof(raw));
+                auto const&       type = MetadataText(scalarType);
+                StateNode::Scalar scalar;
+                if (type == "int64") { scalar = StateNode::Scalar(std::bit_cast<int64_t>(raw)); }
+                else if (type == "uint64") { scalar = StateNode::Scalar(raw); }
+                else if (type == "float64") { scalar = StateNode::Scalar(std::bit_cast<double>(raw)); }
+                else if (type == "bool" && raw <= 1) { scalar = StateNode::Scalar(raw != 0); }
+                else if (type == "none" && raw == 0) { scalar = StateNode::Scalar(nullptr); }
+                else
+                {
+                    throw std::runtime_error("distcp: invalid checkpoint scalar datatype or value");
+                }
+                scalar.replicas = {localRegistry.GlobalRank()};
+                node.data       = std::move(scalar);
+            }
+            else
+            {
+                node.data = StateNode::DynamicSizeBlob{
+                    .replicas = {localRegistry.GlobalRank()}, .handle = reinterpret_cast<uint64_t>(bytes.data), .storageSize = bytes.size};
+                buffers.push_back(std::move(bytes));
+            }
+            return;
+        }
         if (entry->second->text != std::string(KMetadataModule) + ".TensorStorageMetadata")
         {
             throw std::runtime_error("distcp: unsupported checkpoint storage metadata");
         }
+        auto const* request = std::get_if<DTensor>(&node.data);
+        if (request == nullptr) { throw std::runtime_error(fmt::format("distcp: missing tensor destination for '{}'", fqn)); }
         auto const dtype     = MetadataDtype(Field(entry->second, "properties"));
         auto const fullShape = MetadataDimensions(Field(entry->second, "size"));
-        if (request.fulldim != fullShape)
+        if (request->fulldim != fullShape)
         {
             throw std::runtime_error(fmt::format("distcp: checkpoint tensor '{}' shape or datatype does not match destination", fqn));
         }
         auto const chunks = Field(entry->second, "chunks");
         if (chunks->kind != PickleValue::Kind::Sequence) { throw std::runtime_error("distcp: invalid checkpoint tensor chunks"); }
         DTensor loaded(dtype, fullShape);
-        for (auto const& requestedShard : request.shards)
+        for (auto const& requestedShard : request->shards)
         {
             if (requestedShard.sharddim.size() != fullShape.size()) { throw std::runtime_error("distcp: invalid destination shard rank"); }
             for (size_t axis = 0; axis < fullShape.size(); ++axis)
@@ -2132,8 +2097,8 @@ std::vector<ByteStorage> ReadCheckpoint(std::filesystem::path const& ckptDir, St
             loaded.shards.insert(shard);
             buffers.push_back(std::move(destination));
         }
-        LoadedNode(localRegistry, fqn).data = std::move(loaded);
-    }
+        node.data = std::move(loaded);
+    });
     return buffers;
 }
 

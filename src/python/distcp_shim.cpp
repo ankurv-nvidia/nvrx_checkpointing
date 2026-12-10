@@ -92,37 +92,7 @@ static std::vector<std::pair<std::string, std::vector<char>>> ParseObjects(nb::l
     return out;
 }
 
-static void AddScalars(StateTree& tree, Rank rank, nb::dict const& values)
-{
-    for (auto const& [key, value] : values)
-    {
-        auto const        fqn = nb::cast<std::string>(key);
-        StateNode::Scalar scalar;
-        if (nb::isinstance<bool>(value)) { scalar = StateNode::Scalar(nb::cast<bool>(value)); }
-        else if (nb::isinstance<nb::int_>(value))
-        {
-            if (value < nb::int_(0)) { scalar = StateNode::Scalar(nb::cast<int64_t>(value)); }
-            else
-            {
-                scalar = StateNode::Scalar(nb::cast<uint64_t>(value));
-            }
-        }
-        else if (nb::isinstance<nb::float_>(value)) { scalar = StateNode::Scalar(nb::cast<double>(value)); }
-        else
-        {
-            throw std::invalid_argument("Native scalar values require integers, floats, or booleans");
-        }
-        scalar.replicas                  = {rank};
-        auto const [name, parent]        = tree.FindOrAddNodeByFQN(fqn);
-        tree.AddChild(parent, name).data = scalar;
-    }
-}
-
-static nb::list WriteRankShardImpl(std::string const& outDir,
-                                   uint32_t           rank,
-                                   nb::list const&    entriesPy,
-                                   nb::list const&    objectsPy,
-                                   nb::dict const&    scalarsPy)
+static nb::list WriteRankShardImpl(std::string const& outDir, uint32_t rank, nb::list const& entriesPy, nb::list const& objectsPy)
 {
     std::vector<InputEntry> entries;
     entries.reserve(entriesPy.size());
@@ -156,7 +126,6 @@ static nb::list WriteRankShardImpl(std::string const& outDir,
         .peers        = {"localhost"},
     };
     StateTree tree(checkpoint::ipc::SessionId::Default, std::move(topo));
-    AddScalars(tree, Rank{rank}, scalarsPy);
 
     // Build the tree in the post-merge global-registry shape — DTensor
     // leaves keyed by rank — since that's what WriteRankShard's assert
@@ -246,7 +215,7 @@ static Tensor::DimRange ParseSharddim(nb::sequence const& sd)
 // then builds per-rank writeLogs from the same input and calls WriteMetadata.
 // The (file_offset, length) values are used as the verification side-channel
 // inside WriteMetadata — they're asserted against the analytical prediction.
-static void WriteMetadataImpl(std::string const& outDir, nb::list const& tensors, nb::list const& objects, nb::dict const& scalars)
+static void WriteMetadataImpl(std::string const& outDir, nb::list const& tensors, nb::list const& objects)
 {
     RankTopology topo{
         .rank         = Rank{0},
@@ -256,7 +225,6 @@ static void WriteMetadataImpl(std::string const& outDir, nb::list const& tensors
         .peers        = {"localhost"},
     };
     StateTree tree(checkpoint::ipc::SessionId::Default, std::move(topo));
-    AddScalars(tree, Rank{0}, scalars);
 
     for (auto const& tensor : tensors)
     {
@@ -345,7 +313,6 @@ NB_MODULE(_distcp_shim, m)    // NOLINT
           nb::arg("rank"),
           nb::arg("entries"),
           nb::arg("objects") = nb::list(),
-          nb::arg("scalars") = nb::dict(),
           "Write `<out_dir>/__<rank>_0.distcp` from a list of (fqn, dtype_name, "
           "shape, data_bytes) entries and optional (fqn, bytes) objects. Returns the populated writeLog as a list of "
           "(fqn, sharddim, file_offset, length) tuples.");
@@ -355,7 +322,6 @@ NB_MODULE(_distcp_shim, m)    // NOLINT
           nb::arg("out_dir"),
           nb::arg("tensors"),
           nb::arg("objects") = nb::list(),
-          nb::arg("scalars") = nb::dict(),
           "Write `<out_dir>/.metadata` from a list of (fqn, dtype_name, full_shape, "
           "shards) tuples and optional (fqn, bytes) objects. Each shard contains a rank, bounds, and optional tensor properties state. The "
           "per-shard (file_offset, length) is inferred analytically from the "

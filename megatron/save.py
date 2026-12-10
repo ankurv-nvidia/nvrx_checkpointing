@@ -155,7 +155,7 @@ def save_state_dict_checkpoint(  # noqa: PLR0913, PLR0917
                 with _checkpoint_span("nvrx.checkpoint.register_state_dict.serialize_common_state", snapshot_id):
                     buffer = io.BytesIO()
                     torch.save([common], buffer)
-                    captured[_DCP_COMMON_STATE_KEY] = memoryview(buffer.getvalue())
+                    captured[_DCP_COMMON_STATE_KEY] = buffer.getvalue()
         root.register_state_dict(captured)
     if writer.snapshot_id is None:
         root.finalize_registry()
@@ -236,9 +236,10 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
         try:
             with assert_cuda_memory_unchanged(span):
                 iteration = save_args.iteration
+                config = global_vars.get_run_config()
                 args = checkpointing_module.project_checkpoint_policy(
                     get_args(),
-                    global_vars.get_run_config().checkpoint,
+                    config.checkpoint,
                     **({} if save_args.output_directory is None else {"save": save_args.output_directory}),
                 )
                 rank = args.rank
@@ -260,7 +261,7 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                             print_rank_0(f"Took {wait_milliseconds:.3f} ms")
 
                     with _checkpoint_span("megatron.checkpoint.save.state_dict", iteration):
-                        metadata = _build_sharded_state_dict_metadata(dp_cp_group=save_args.dp_cp_group, ckpt_format="torch_dist")
+                        metadata = _build_sharded_state_dict_metadata(dp_cp_group=save_args.dp_cp_group, ckpt_format=ckpt_format)
                         if args.use_distributed_optimizer:
                             print_rank_0(
                                 f"Storing distributed optimizer sharded state of type {metadata['distrib_optim_sharding_type']}",
@@ -289,16 +290,17 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                                 optim_sd_kwargs={"metadata": metadata},
                                 model_sd_kwargs={"metadata": metadata},
                                 rerun_state=rerun_state,
-                                ckpt_format="torch_dist",
+                                ckpt_format=ckpt_format,
                                 save=args.save,
                                 verify_integrity=args.verify_integrity,
                             )
                         state_dict["num_floating_point_operations_so_far"] = save_args.num_floating_point_operations_so_far
                         train_state = None
                         if ckpt_format == "fsdp_dtensor":
-                            state_dict = preprocess_fsdp_dtensor_state_dict(args, state_dict, model[0])
-                        elif rank == 0:
-                            state_dict[_CONTENT_METADATA_KEY] = {key: value for key, value in metadata.items() if key != "dp_cp_group"}
+                            state_dict = preprocess_fsdp_dtensor_state_dict(config.model.transformer, state_dict, model[0])
+                        if rank == 0:
+                            if ckpt_format == "torch_dist":
+                                state_dict[_CONTENT_METADATA_KEY] = {key: value for key, value in metadata.items() if key != "dp_cp_group"}
                             if (state := global_vars.get_train_state()) is not None:
                                 train_state = replace(
                                     state,

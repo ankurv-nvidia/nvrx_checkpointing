@@ -673,6 +673,7 @@ template <> struct fmt::formatter<StateNode::Variant> : fmt::formatter<std::stri
         {
             auto scalar = std::get<StateNode::Scalar>(var);
             auto t      = scalar.GetType();
+            if (t == StateNode::Scalar::Type::Unknown()) { return fmt::format_to(ctx.out(), "node:scalar null"); }
             if (StateNode::Scalar::Type::IsFloat(t)) { return fmt::format_to(ctx.out(), "node:scalar {}", scalar.Cast<double>()); }
             if (StateNode::Scalar::Type::IsSigned(t)) { return fmt::format_to(ctx.out(), "node:scalar {}", scalar.Cast<int64_t>()); }
             if (StateNode::Scalar::Type::IsUnsigned(t)) { return fmt::format_to(ctx.out(), "node:scalar {}", scalar.Cast<uint64_t>()); }

@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import inspect
+from argparse import Namespace
 from contextvars import ContextVar
+from copy import deepcopy
 from functools import wraps
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import torch.distributed as dist
@@ -40,26 +43,23 @@ def _wrap_load(function: Callable[..., Any]) -> Callable[..., Any]:
         if directory is None:
             return function(*args, **kwargs)
         directory = Path(directory)
-        if not (directory / ".metadata").is_file():
+        if not (directory / ".metadata").is_file() or (directory / "metadata.json").is_file():
             return function(*args, **kwargs)
         planner = call.arguments.get("planner")
-        if (
-            planner is not None
-            and type(planner).__module__ != "torch.distributed.checkpoint.default_planner"
-            and (directory / "metadata.json").is_file()
-        ):
-            return function(*args, **kwargs)
         state = call.arguments["state_dict"]
         if "args" in state and state["args"] is None and (template := _BOOTSTRAP_TEMPLATE.get()) is not None:
-            state["args"] = template
+            state["args"] = deepcopy(template)
+            if getattr(template, "ckpt_format", None) == "fsdp_dtensor" and not hasattr(template, "params_dtype"):
+                from megatron.training.arguments import validate_args  # noqa: PLC0415
+
+                state["args"] = validate_args(state["args"])
+        elif isinstance(state.get("args"), (Namespace, SimpleNamespace)):
+            state["args"] = deepcopy(state["args"])
         initialized = dist.is_available() and dist.is_initialized()
-        checkpoint.load_checkpoint(
-            directory,
-            state,
-            rank=dist.get_rank() if initialized else 0,
-            world_size=dist.get_world_size() if initialized else 1,
-            allow_partial_load=getattr(planner, "allow_partial_load", False),
-        )
+        rank = dist.get_rank() if initialized else 0
+        world_size = dist.get_world_size() if initialized else 1
+        root = checkpoint.model_state.create_root(0, rank, world_size, ["localhost"], world_size)
+        root.load_checkpoint(directory, state, allow_partial_load=getattr(planner, "allow_partial_load", False))
         return None
 
     return load

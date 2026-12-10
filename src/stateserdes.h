@@ -298,7 +298,8 @@ struct StateSerDes
             {
                 auto const& scalar = std::get<StateNode::Scalar>(node.data);
                 auto const& t      = scalar.GetType();
-                if (StateNode::Scalar::Type::IsFloat(t)) { fmt::print(ostrm, "{}: {}\n", name, scalar.template Cast<double>()); }
+                if (t == StateNode::Scalar::Type::Unknown()) { fmt::print(ostrm, "{}: null\n", name); }
+                else if (StateNode::Scalar::Type::IsFloat(t)) { fmt::print(ostrm, "{}: {}\n", name, scalar.template Cast<double>()); }
                 else if (StateNode::Scalar::Type::IsSigned(t)) { fmt::print(ostrm, "{}: {}\n", name, scalar.template Cast<int64_t>()); }
                 else if (StateNode::Scalar::Type::IsUnsigned(t)) { fmt::print(ostrm, "{}: {}\n", name, scalar.template Cast<uint64_t>()); }
                 else

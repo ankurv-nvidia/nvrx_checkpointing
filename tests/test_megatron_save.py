@@ -55,8 +55,9 @@ def save(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType]:
         get_rng_state=lambda *_args, **_kwargs: {},
         maybe_save_dataloader_state=lambda *_args, **_kwargs: None,
         project_checkpoint_policy=lambda args, checkpoint, **overrides: SimpleNamespace(**{**vars(args), **vars(checkpoint), **overrides}),
+        preprocess_fsdp_dtensor_state_dict=lambda _config, state, _model: state,
     )
-    run_config = SimpleNamespace(checkpoint=SimpleNamespace(verify_integrity=False))
+    run_config = SimpleNamespace(checkpoint=SimpleNamespace(verify_integrity=False), model=SimpleNamespace(transformer=object()))
     global_vars = _module(
         "megatron.training.global_vars",
         get_args=SimpleNamespace,
@@ -773,11 +774,13 @@ def test_async_finalize_publishes_inside_its_iteration_span(
 
 
 @pytest.mark.parametrize("async_save", [False, True])
+@pytest.mark.parametrize("ckpt_format", ["torch_dist", "fsdp_dtensor"])
 def test_save_publishes_training_state_after_durability(
     save: ModuleType,
     retention: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
     async_save: bool,
+    ckpt_format: str,
 ) -> None:
     @dataclass
     class TrainState:
@@ -801,6 +804,7 @@ def test_save_publishes_training_state_after_durability(
         return save._pending
 
     retention.args.async_save = async_save
+    retention.args.ckpt_format = ckpt_format
     monkeypatch.setattr(save.global_vars, "get_train_state", lambda: state)
     monkeypatch.setattr(save, "save_state_dict_checkpoint", stage)
     monkeypatch.setattr(
@@ -810,7 +814,7 @@ def test_save_publishes_training_state_after_durability(
         raising=False,
     )
 
-    save.save_checkpoint(_save_args(save, 120, object(), None, None, 50))
+    save.save_checkpoint(_save_args(save, 120, [object()], None, None, 50))
 
     assert state == TrainState()
     if async_save:
@@ -1013,6 +1017,7 @@ def test_common_state_serialization_uses_each_save_values(
         _submit_state(save, state, tmp_path / str(iteration)).result(timeout=5)
 
     actual = [state[save._DCP_COMMON_STATE_KEY] for state in writer.roots[0].states]
+    assert all(isinstance(value, bytes) for value in actual)
     assert actual == [b"a" * 100, b"b" * 100, b"c" * 100]
 
 
@@ -1098,14 +1103,17 @@ def test_state_dict_save_retries_failed_owner_initialization(
 
 
 @pytest.mark.parametrize("async_save", [False, True])
+@pytest.mark.parametrize("ckpt_format", ["torch_dist", "fsdp_dtensor"])
 def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_api(
     save: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     async_save: bool,
+    ckpt_format: str,
 ) -> None:
     args = SimpleNamespace(rank=0, save=tmp_path, use_distributed_optimizer=False, async_save=async_save, verify_integrity=False)
-    save_args = _save_args(save, 40, object(), "optimizer", "scheduler", 99, train_data_iterator="loader")
+    args.ckpt_format = ckpt_format
+    save_args = _save_args(save, 40, [object()], "optimizer", "scheduler", 99, train_data_iterator="loader")
     rng = {"cpu": "rng state"}
     rerun = {"counter": "rerun state"}
     payload = {"model": {"weight": torch.ones(2)}, "optimizer": {"step": 40}, "rng_state": rng, "rerun_state_machine": rerun}
@@ -1116,13 +1124,24 @@ def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_ap
         assert values == (args, save_args.model, "optimizer", "scheduler", rng)
         assert kwargs["rerun_state"] is rerun
         assert kwargs["iteration"] == save_args.iteration
+        assert kwargs["ckpt_format"] == ckpt_format
         return payload
+
+    def metadata(**kwargs: object) -> dict:
+        assert kwargs == {"dp_cp_group": None, "ckpt_format": ckpt_format}
+        return {"dp_cp_group": "group", "version": 3}
+
+    def preprocess(config: object, state: dict, model: object) -> dict:
+        assert config is save.global_vars.get_run_config().model.transformer
+        assert model is save_args.model[0]
+        events.append("preprocess")
+        return state
 
     def save_state(state: dict, directory: Path, snapshot_id: int, **kwargs: object) -> object:
         assert state is payload
         assert directory == tmp_path / "iter_0000040"
         assert snapshot_id == save_args.iteration
-        assert kwargs == {"async_save": async_save, "verify_integrity": False}
+        assert kwargs == {"async_save": async_save, "verify_integrity": False, "ckpt_format": ckpt_format}
         events.append("shared API")
         if async_save:
             save._pending = request = save._PendingSave(future)
@@ -1133,7 +1152,8 @@ def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_ap
     monkeypatch.setattr(save, "get_rng_state", lambda *_args, **_kwargs: rng)
     monkeypatch.setattr(save, "get_rerun_state_machine", lambda: SimpleNamespace(state_dict=lambda **_kwargs: rerun))
     monkeypatch.setattr(save, "generate_state_dict", generate)
-    monkeypatch.setattr(save, "_build_sharded_state_dict_metadata", lambda *_args, **_kwargs: {"dp_cp_group": "group", "version": 3})
+    monkeypatch.setattr(save, "_build_sharded_state_dict_metadata", metadata)
+    monkeypatch.setattr(save, "preprocess_fsdp_dtensor_state_dict", preprocess)
     monkeypatch.setattr(save, "get_checkpoint_name", lambda *_args, **_kwargs: tmp_path / "iter_0000040")
     monkeypatch.setattr(save, "maybe_save_dataloader_state", lambda *_args, **_kwargs: events.append("loader"))
     _record_tracker(save, monkeypatch, events, "published")
@@ -1142,8 +1162,8 @@ def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_ap
     save.save_checkpoint(save_args)
 
     assert payload["num_floating_point_operations_so_far"] == save_args.num_floating_point_operations_so_far
-    assert payload["content_metadata"] == {"version": 3}
-    expected = ["loader", "shared API"]
+    assert payload.get("content_metadata") == ({"version": 3} if ckpt_format == "torch_dist" else None)
+    expected = (["preprocess"] if ckpt_format == "fsdp_dtensor" else []) + ["loader", "shared API"]
     if async_save:
         assert events == expected
         save.maybe_finalize_async_save()
@@ -1191,9 +1211,10 @@ def test_legacy_save_completes_omitted_runtime_state_after_loader_sidecar(
 
     iteration = 8
 
-    def save_state(state: dict, _directory: Path, snapshot_id: int, *, async_save: bool, verify_integrity: bool) -> None:
+    def save_state(state: dict, _directory: Path, snapshot_id: int, *, async_save: bool, verify_integrity: bool, ckpt_format: str) -> None:
         assert not async_save
         assert not verify_integrity
+        assert ckpt_format == "torch_dist"
         assert snapshot_id == iteration
         captured.append(state)
         events.append("shared API")
