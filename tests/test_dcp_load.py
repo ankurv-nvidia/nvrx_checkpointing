@@ -16,7 +16,6 @@ from __future__ import annotations
 
 # The CTest registration puts the build directory, which holds the shim, on the import path.
 import io
-import json
 import os
 from itertools import product
 from typing import TYPE_CHECKING
@@ -328,7 +327,7 @@ def test_registered_tensor_properties_match_dcp_sources(
             "dense.weight": torch.zeros(shape[0], shape[1] * 2),
             "experts.weight": torch.zeros(expert_shape),
             "experts.irregular": torch.zeros(expert_shape),
-            "scalar": torch.zeros(1),
+            "scalar": torch.zeros(()),
             "singleton": torch.zeros(1, 3),
         }
         dcp.load(loaded, checkpoint_id=checkpoint_dir)
@@ -337,7 +336,7 @@ def test_registered_tensor_properties_match_dcp_sources(
         torch.testing.assert_close(
             loaded["experts.irregular"], torch.stack([shard.data for shard in irregular_experts]).reshape(expert_shape),
         )
-        torch.testing.assert_close(loaded["scalar"], scalar.reshape(1))
+        torch.testing.assert_close(loaded["scalar"], scalar)
         torch.testing.assert_close(loaded["singleton"], singleton)
 
 
@@ -354,10 +353,7 @@ def test_common_state_is_embedded_and_fresh_for_each_checkpoint(tmp_path) -> Non
     for checkpoint_dir, expected in checkpoints:
         assert _load_common_state(checkpoint_dir) == expected
         assert not (checkpoint_dir / "common.pt").exists()
-        assert json.loads((checkpoint_dir / "metadata.json").read_text()) == {
-            "sharded_backend": "torch_dist",
-            "sharded_backend_version": 1,
-        }
+        assert not (checkpoint_dir / "metadata.json").exists()
 
 
 @given(state_dict=_state_dict())

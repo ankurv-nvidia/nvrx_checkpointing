@@ -1,6 +1,7 @@
 
 #include "binding.h"
 #include "checkpoint.h"
+#include "distcp.h"
 #include "messages.h"
 #include "state.h"
 #include "tensor.h"
@@ -386,14 +387,10 @@ static std::vector<char> SliceBlob(nb::handle value)
 
 static std::vector<char> StringBlob(nb::handle value)
 {
-    auto       string = nb::cast<nb::str>(value);
-    Py_ssize_t len    = 0;
-    auto*      ptr    = PyUnicode_AsWideCharString(string.ptr(), &len);
-    if (ptr == nullptr) { throw nb::python_error(); }
-    auto const*       begin = reinterpret_cast<char const*>(ptr);    // NOLINT
-    std::vector<char> blob(begin, begin + static_cast<size_t>(len * 2));
-    PyMem_Free(ptr);
-    return blob;
+    Py_ssize_t  size = 0;
+    auto const* text = PyUnicode_AsUTF8AndSize(value.ptr(), &size);
+    if (text == nullptr) { throw nb::python_error(); }
+    return {text, text + size};    // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
 
 static std::vector<char> BytesBlob(nb::handle value)
@@ -413,19 +410,14 @@ template <typename T, typename TPy> static std::vector<char> TrivialTupleBlob(nb
 
 template <typename TPy> static std::vector<char> StringTupleBlob(nb::handle value)
 {
-    auto   obj  = nb::cast<TPy>(value);
-    size_t size = 0;
-    for (size_t i = 0; i < obj.size(); ++i) { size += (PyObject_Length(obj[i].ptr()) * sizeof(wchar_t)); }
-    std::vector<char> data(size);
-    auto              it = data.begin();
-    for (size_t i = 0; i < obj.size(); ++i)
+    std::vector<char> data;
+    for (auto item : nb::cast<TPy>(value))
     {
-        Py_ssize_t len  = 0;
-        auto*      wide = PyUnicode_AsWideCharString(obj[i].ptr(), &len);
-        if (wide == nullptr) { throw nb::python_error(); }
-        auto* ptr = reinterpret_cast<char*>(wide);          // NOLINT
-        it        = std::copy(ptr, ptr + (len * 2), it);    // NOLINT
-        PyMem_Free(wide);
+        auto const     text = StringBlob(item);
+        uint64_t const size = text.size();
+        auto const*    head = reinterpret_cast<char const*>(&size);    // NOLINT
+        data.insert(data.end(), head, head + sizeof(size));            // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        data.insert(data.end(), text.begin(), text.end());
     }
     return data;
 }
@@ -457,14 +449,14 @@ static std::vector<char> NumPyRngStateBlob(nb::tuple const& tuple)
     auto       state   = nb::cast<nb::ndarray<uint32_t>>(tuple[1]);
     auto       state1  = nb::cast<int64_t>(tuple[2]);
     auto       state2  = nb::cast<int64_t>(tuple[3]);
-    auto       state3  = nb::cast<float>(tuple[4]);
+    auto       state3  = nb::cast<double>(tuple[4]);
     Py_ssize_t len     = 0;
     auto*      nameptr = reinterpret_cast<char*>(PyUnicode_AsWideCharString(name.ptr(), &len));    // NOLINT
     if (nameptr == nullptr) { throw nb::python_error(); }
     auto rngNameLen = static_cast<uint16_t>(len);
 
     auto size
-        = sizeof(rngNameLen) + (rngNameLen * sizeof(wchar_t)) + (state.size() * sizeof(uint32_t)) + (sizeof(int64_t) * 2) + sizeof(float);
+        = sizeof(rngNameLen) + (rngNameLen * sizeof(wchar_t)) + (state.size() * sizeof(uint32_t)) + (sizeof(int64_t) * 2) + sizeof(state3);
     std::vector<char> data(size);
     size_t            offset = 0;
     auto              append = [&](void const* source, size_t bytes) {
@@ -481,6 +473,127 @@ static std::vector<char> NumPyRngStateBlob(nb::tuple const& tuple)
     assert(offset == size);
     PyMem_Free(nameptr);
     return data;
+}
+
+static std::string_view BlobView(StateNode const& node)
+{
+    auto const& blob = std::get<StateNode::DynamicSizeBlob>(node.data);
+    return {reinterpret_cast<char const*>(blob.handle), blob.storageSize};    // NOLINT
+}
+
+template <typename T> static std::vector<T> BlobValues(std::string_view data)
+{
+    if (data.size() % sizeof(T) != 0) { throw std::runtime_error("Checkpoint blob size is not a multiple of its element size"); }
+    std::vector<T> values(data.size() / sizeof(T));
+    std::memcpy(values.data(), data.data(), data.size());
+    return values;
+}
+
+static nb::object ScalarValue(StateTree const& /* tree */, StateNode const& node, nb::handle current)
+{
+    auto const& scalar = std::get<StateNode::Scalar>(node.data);
+    auto const  type   = scalar.GetType();
+    auto const  typed  = [current](nb::handle value) { return current.is_none() ? nb::borrow(value) : current.type()(value); };
+    if (Primitives64Bit::Type::IsFloat(type)) { return typed(nb::cast(scalar.Cast<double>())); }
+    if (Primitives64Bit::Type::IsBoolean(type)) { return typed(nb::cast(scalar.Cast<bool>())); }
+    if (Primitives64Bit::Type::IsUnsigned(type)) { return typed(nb::cast(scalar.Cast<uint64_t>())); }
+    return typed(nb::cast(scalar.Cast<int64_t>()));
+}
+
+static nb::object StringValue(StateTree const& /* tree */, StateNode const& node, nb::handle /* current */)
+{
+    auto const text = BlobView(node);
+    return nb::str(text.data(), text.size());
+}
+
+static nb::object BytesValue(StateTree const& /* tree */, StateNode const& node, nb::handle /* current */)
+{
+    auto const data = BlobView(node);
+    return nb::bytes(data.data(), data.size());
+}
+
+static nb::object SliceValue(StateTree const& /* tree */, StateNode const& node, nb::handle /* current */)
+{
+    auto const bounds = BlobValues<int64_t>(BlobView(node));
+    if (bounds.size() != 3) { throw std::runtime_error("Checkpoint slice holds three bounds"); }
+    return nb::slice(bounds[0], bounds[1], bounds[2]);
+}
+
+template <typename T, typename TPy>
+static nb::object TrivialTupleValue(StateTree const& /* tree */, StateNode const& node, nb::handle /* current */)
+{
+    nb::list items;
+    for (auto const value : BlobValues<T>(BlobView(node))) { items.append(value); }
+    return TPy(items);
+}
+
+template <typename TPy> static nb::object StringTupleValue(StateTree const& /* tree */, StateNode const& node, nb::handle /* current */)
+{
+    nb::list items;
+    for (auto data = BlobView(node); !data.empty();)
+    {
+        uint64_t size{};
+        if (data.size() < sizeof(size)) { throw std::runtime_error("Checkpoint string sequence is truncated"); }
+        std::memcpy(&size, data.data(), sizeof(size));
+        data.remove_prefix(sizeof(size));
+        if (size > data.size()) { throw std::runtime_error("Checkpoint string sequence is truncated"); }
+        auto const text = data.substr(0, size);
+        items.append(nb::str(text.data(), text.size()));
+        data.remove_prefix(size);
+    }
+    return TPy(items);
+}
+
+static nb::object EnumListValue(StateTree const& /* tree */, StateNode const& node, nb::handle current)
+{
+    auto const members = nb::cast<nb::list>(current);
+    auto const values  = BlobValues<int64_t>(BlobView(node));
+    nb::list   items;
+    for (size_t i = 0; i < values.size(); ++i) { items.append(members[std::min(i, members.size() - 1)].type()(values[i])); }
+    return items;
+}
+
+static nb::object PythonRngStateValue(StateTree const& /* tree */, StateNode const& node, nb::handle /* current */)
+{
+    auto const words = BlobValues<int64_t>(BlobView(node));
+    if (words.empty()) { throw std::runtime_error("Checkpoint Python RNG state is empty"); }
+    nb::list state;
+    for (auto const word : std::span(words).subspan(1)) { state.append(word); }
+    return nb::make_tuple(words[0], nb::tuple(state), nb::none());
+}
+
+static nb::object NumPyRngStateValue(StateTree const& /* tree */, StateNode const& node, nb::handle /* current */)
+{
+    auto data = BlobView(node);
+    auto take = [&data](void* target, size_t size) {
+        if (size > data.size()) { throw std::runtime_error("Checkpoint NumPy RNG state is truncated"); }
+        std::memcpy(target, data.data(), size);
+        data.remove_prefix(size);
+    };
+    uint16_t nameLength{};
+    take(&nameLength, sizeof(nameLength));
+    std::wstring name(nameLength, L'\0');
+    take(name.data(), nameLength * sizeof(wchar_t));
+    int64_t    position{};
+    int64_t    hasGaussian{};
+    double     gaussian{};
+    auto const keyBytes = data.size() - std::min(data.size(), sizeof(position) + sizeof(hasGaussian) + sizeof(gaussian));
+    auto const numpy    = nb::module_::import_("numpy");
+    auto       keys     = numpy.attr("frombuffer")(nb::bytes(data.data(), keyBytes), numpy.attr("uint32")).attr("copy")();
+    data.remove_prefix(keyBytes);
+    take(&position, sizeof(position));
+    take(&hasGaussian, sizeof(hasGaussian));
+    take(&gaussian, sizeof(gaussian));
+    auto label = nb::steal(PyUnicode_FromWideChar(name.data(), static_cast<Py_ssize_t>(name.size())));
+    if (!label.is_valid()) { throw nb::python_error(); }
+    return nb::make_tuple(label, keys, position, hasGaussian, gaussian);
+}
+
+static nb::object CheckpointValue(StateTree const& tree, StateNode const& node, nb::handle current)
+{
+    if (node.GetType() == StateNode::Type::Scalar) { return ScalarValue(tree, node, current); }
+    if (node.GetType() == StateNode::Type::DynamicSizeBlob) { return BytesValue(tree, node, current); }
+    return nb::borrow(current);
 }
 
 static bool IsEnum(nb::handle const& obj)
@@ -536,10 +649,15 @@ static void RegisterStateDictRecrContainerItem(PyStateDictAccessor&           sc
                                                bool                           recursive,
                                                std::unordered_set<PyObject*>& visited,
                                                nb::str const&                 key,
-                                               nb::handle const&              val)
+                                               nb::handle const&              val,
+                                               PySlot                         slot)
 {
     // check if nonetype
-    if (val.is_none()) { return; }
+    if (val.is_none())
+    {
+        if (scan.Loading()) { scan.RegisterState(node, StrView(key), StateNode::Variant{}, slot, CheckpointValue); }
+        return;
+    }
     std::string_view keyView = StrView(key);
     if (!nb::isinstance<nb::str>(key) && !nb::isinstance<int64_t>(key))
     {
@@ -549,38 +667,44 @@ static void RegisterStateDictRecrContainerItem(PyStateDictAccessor&           sc
 
     if (nb::isinstance<int64_t>(val) || nb::isinstance<double>(val) || nb::isinstance<bool>(val))
     {    //
-        scan.RegisterState(node, keyView, ScalarState(val));
+        scan.RegisterState(node, keyView, ScalarState(val), slot, ScalarValue);
     }
-    else if (nb::isinstance<nb::str>(val)) { scan.RegisterState(node, keyView, StringBlob(val)); }
-    else if (nb::isinstance<nb::bytes>(val)) { scan.RegisterState(node, keyView, BytesBlob(val)); }
+    else if (nb::isinstance<nb::str>(val)) { scan.RegisterState(node, keyView, StringBlob(val), slot, StringValue); }
+    else if (nb::isinstance<nb::bytes>(val)) { scan.RegisterState(node, keyView, BytesBlob(val), slot, BytesValue); }
     else if (IsEnum(val))
     {
         if (!nb::isinstance<int64_t>(val.attr("value")))
         {
             throw std::runtime_error("[TODO][StateDict::Register] Only Integer enums supported");
         }
-        scan.RegisterState(node, keyView, StateNode::Scalar{nb::cast<int64_t>(val.attr("value"))});
+        scan.RegisterState(node, keyView, StateNode::Scalar{nb::cast<int64_t>(val.attr("value"))}, slot, ScalarValue);
     }
     else if (nb::isinstance<nb::tuple>(val))
     {
         auto tupleSize = nb::cast<nb::tuple>(val).size();
         auto tupleObj  = nb::cast<nb::tuple>(val);
         if (tupleSize == 0) { return; }
-        if (IsPythonRngState(tupleObj)) { scan.RegisterState(node, keyView, PythonRngStateBlob(tupleObj)); }
-        else if (IsNumPyRngState(tupleObj)) { scan.RegisterState(node, keyView, NumPyRngStateBlob(tupleObj)); }
-        else if (IsTuple<nb::str, nb::tuple>(tupleObj)) { scan.RegisterState(node, keyView, StringTupleBlob<nb::tuple>(tupleObj)); }
+        if (IsPythonRngState(tupleObj)) { scan.RegisterState(node, keyView, PythonRngStateBlob(tupleObj), slot, PythonRngStateValue); }
+        else if (IsNumPyRngState(tupleObj)) { scan.RegisterState(node, keyView, NumPyRngStateBlob(tupleObj), slot, NumPyRngStateValue); }
+        else if (IsTuple<nb::str, nb::tuple>(tupleObj))
+        {
+            scan.RegisterState(node, keyView, StringTupleBlob<nb::tuple>(tupleObj), slot, StringTupleValue<nb::tuple>);
+        }
         else if (IsTuple<int64_t, nb::tuple>(tupleObj))
         {
-            scan.RegisterState(node, keyView, TrivialTupleBlob<int64_t, nb::tuple>(tupleObj));
+            scan.RegisterState(node, keyView, TrivialTupleBlob<int64_t, nb::tuple>(tupleObj), slot, TrivialTupleValue<int64_t, nb::tuple>);
         }
-        else if (IsTuple<double, nb::tuple>(tupleObj)) { scan.RegisterState(node, keyView, TrivialTupleBlob<double, nb::tuple>(tupleObj)); }
+        else if (IsTuple<double, nb::tuple>(tupleObj))
+        {
+            scan.RegisterState(node, keyView, TrivialTupleBlob<double, nb::tuple>(tupleObj), slot, TrivialTupleValue<double, nb::tuple>);
+        }
         else
         {
             throw std::runtime_error(
                 fmt::format("[TODO]StateDict::Register] Unsupported tuple element type for key: {} obj = {}", key, nb::str(tupleObj)));
         }
     }
-    else if (nb::isinstance<nb::slice>(val)) { scan.RegisterState(node, keyView, SliceBlob(val)); }
+    else if (nb::isinstance<nb::slice>(val)) { scan.RegisterState(node, keyView, SliceBlob(val), slot, SliceValue); }
     else if (nb::isinstance<nb::list>(val))
     {
         auto listObj = nb::cast<nb::list>(val);
@@ -590,10 +714,19 @@ static void RegisterStateDictRecrContainerItem(PyStateDictAccessor&           sc
         // below get a chance to mis-classify them (a list of DTensor
         // instances trips `Unsupported list element type`).
         if (TryRegisterTorchStateDictList(scan, node, key, listObj)) { return; }
-        if (IsTuple<nb::str, nb::list>(listObj)) { scan.RegisterState(node, keyView, StringTupleBlob<nb::list>(listObj)); }
-        else if (IsTuple<int64_t, nb::list>(listObj)) { scan.RegisterState(node, keyView, TrivialTupleBlob<int64_t, nb::list>(listObj)); }
-        else if (IsTuple<double, nb::list>(listObj)) { scan.RegisterState(node, keyView, TrivialTupleBlob<double, nb::list>(listObj)); }
-        else if (IsEnumList(listObj)) { scan.RegisterState(node, keyView, EnumListBlob(listObj)); }
+        if (IsTuple<nb::str, nb::list>(listObj))
+        {
+            scan.RegisterState(node, keyView, StringTupleBlob<nb::list>(listObj), slot, StringTupleValue<nb::list>);
+        }
+        else if (IsTuple<int64_t, nb::list>(listObj))
+        {
+            scan.RegisterState(node, keyView, TrivialTupleBlob<int64_t, nb::list>(listObj), slot, TrivialTupleValue<int64_t, nb::list>);
+        }
+        else if (IsTuple<double, nb::list>(listObj))
+        {
+            scan.RegisterState(node, keyView, TrivialTupleBlob<double, nb::list>(listObj), slot, TrivialTupleValue<double, nb::list>);
+        }
+        else if (IsEnumList(listObj)) { scan.RegisterState(node, keyView, EnumListBlob(listObj), slot, EnumListValue); }
         else if (IsTuple<nb::dict, nb::list>(listObj))
         {
             if (recursive)
@@ -621,8 +754,14 @@ static void RegisterStateDictRecrContainerItem(PyStateDictAccessor&           sc
                     {
                         auto const elementKey = fmt::format("{}.[list]#{}.[list]#{}", keyView, i, j);
                         auto const element    = nb::borrow<nb::object>(item[j]);
-                        RegisterStateDictRecrContainerItem(
-                            scan, node, recursive, visited, nb::str(elementKey.c_str(), elementKey.size()), element);
+                        auto const index      = nb::int_(j);
+                        RegisterStateDictRecrContainerItem(scan,
+                                                           node,
+                                                           recursive,
+                                                           visited,
+                                                           nb::str(elementKey.c_str(), elementKey.size()),
+                                                           element,
+                                                           PySlot{.container = item, .key = index});
                     }
                 }
             }
@@ -633,7 +772,7 @@ static void RegisterStateDictRecrContainerItem(PyStateDictAccessor&           sc
                 fmt::format("[TODO]StateDict::Register] Unsupported list element type for key: {} obj = {}", key, nb::str(listObj)));
         }
     }
-    else if (TryRegisterTorchStateDict(scan, node, key, val)) {}
+    else if (TryRegisterTorchStateDict(scan, node, key, val, slot)) {}
     else if (recursive)
     {
         if (nb::isinstance<nb::dict>(val))
@@ -688,7 +827,8 @@ void RegisterStateDictRecr(PyStateDictAccessor&           scan,
             auto                   value = nb::borrow<nb::object>(container[key]);
             try
             {
-                RegisterStateDictRecrContainerItem(scan, node, recursive, visited, nb::str(key), value);
+                RegisterStateDictRecrContainerItem(
+                    scan, node, recursive, visited, nb::str(key), value, PySlot{.container = container, .key = key});
             } catch (std::exception const& e)
             {
                 fmt::print(stderr,
@@ -724,8 +864,70 @@ static void SaveAsync(PythonStateTree& self, int iteration, std::filesystem::pat
     self.ChainAsyncCall([&self, iteration, dirpath] { self.SaveCheckpoint(static_cast<cipc::SnapshotId>(iteration), dirpath); });
 }
 
+namespace
+{
+struct LoadAccessor : PyStateDictAccessor
+{
+    LoadAccessor(StateTree& tree, bool restoring) : _tree(tree), _restoring(restoring) {}
+
+    [[nodiscard]] bool         Loading() const override { return true; }
+    [[nodiscard]] RankTopology GetRankTopo() const override { return _tree.Topo(); }
+    [[nodiscard]] std::string  GetNodeId(StateNode::Handle node) const override
+    { return node == StateNode::Handle::Invalid ? std::string{} : _tree.GetNodeId(node); }
+
+    StateNode* AddDictionaryChild(StateNode::Handle parent, std::string_view name) override
+    { return RegisterState(parent, name, StateNode::Dict{}); }
+
+    StateNode* RegisterState(StateNode::Handle parent, std::string_view name, StateNode::Variant data) override
+    {
+        if (parent == StateNode::Handle::Invalid) { return nullptr; }
+        auto const path = _tree.GetNodeId(parent);
+        return RegisterStateByFQN(path.empty() ? std::string(name) : fmt::format("{}.{}", path, name), std::move(data));
+    }
+
+    // The tree splits every address on dots, as the checkpoint reader does.
+    StateNode* RegisterStateByFQN(std::string_view fqn, StateNode::Variant data) override
+    {
+        if (_restoring)
+        {
+            auto const handle = _tree.FindNodeByFQN(fqn);
+            return handle == StateNode::Handle::Invalid ? nullptr : &_tree.GetNode(handle);
+        }
+        if (!std::holds_alternative<StateNode::Dict>(data) && !std::holds_alternative<DTensor>(data)) { return nullptr; }
+        auto [name, parent] = _tree.FindOrAddNodeByFQN(fqn);
+        auto& node          = _tree.FindOrAddDictChild(parent, name);
+        if (std::holds_alternative<DTensor>(data)) { node.data = std::move(data); }
+        return &node;
+    }
+
+    void     AcquireTensorObjectRefForSnapshot(StateNode::Handle /* node */, nb::object const& /* obj */) override {}
+    void     RetainQuantHeader(std::unique_ptr<checkpoint::quant::Header> /* header */) override {}
+    uint64_t RetainBlobData(std::vector<char> /* data */) override { return 0; }
+
+    void Restore(StateNode const& node, PySlot slot, PyDecoder decoder) override
+    {
+        if (!_restoring) { return; }
+        nb::object const current = slot.container[slot.key];
+        slot.container[slot.key] = decoder(_tree, node, current);
+    }
+
+    private:
+    StateTree& _tree;
+    bool       _restoring;
+};
+}    // namespace
+
 static void LoadPythonCheckpoint(PythonStateTree& self, std::filesystem::path const& path, nb::dict const& state, bool allowPartial)
-{}
+{
+    StateTree                     tree(self.SnapshotRegistry().SessionId(), self.SnapshotRegistry().Topo());
+    LoadAccessor                  planner(tree, false);
+    std::unordered_set<PyObject*> planned;
+    RegisterStateDictRecr(planner, StateNode::Handle::Root, state, true, planned);
+    auto const                    buffers = checkpoint::distcp::ReadCheckpoint(path, tree, allowPartial);
+    LoadAccessor                  restorer(tree, true);
+    std::unordered_set<PyObject*> restored;
+    RegisterStateDictRecr(restorer, StateNode::Handle::Root, state, true, restored);
+}
 
 NB_MODULE(checkpoint, m)    // NOLINT
 {

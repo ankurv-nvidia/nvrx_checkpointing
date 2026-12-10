@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 import torch
 from megatron.core import mpu
 from megatron.core.dist_checkpointing import validation as checkpoint_validation
+from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
 from megatron.core.dist_checkpointing.state_dict_utils import save_preprocess
 from megatron.core.msc_utils import maybe_msc
 from megatron.core.rerun_state_machine import get_rerun_state_machine
@@ -155,7 +156,7 @@ def save_state_dict_checkpoint(  # noqa: PLR0913, PLR0917
                 with _checkpoint_span("nvrx.checkpoint.register_state_dict.serialize_common_state", snapshot_id):
                     buffer = io.BytesIO()
                     torch.save([common], buffer)
-                    captured[_DCP_COMMON_STATE_KEY] = memoryview(buffer.getvalue())
+                    captured[_DCP_COMMON_STATE_KEY] = buffer.getvalue()
         root.register_state_dict(captured)
     if writer.snapshot_id is None:
         root.finalize_registry()
@@ -168,6 +169,8 @@ def save_state_dict_checkpoint(  # noqa: PLR0913, PLR0917
         _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="native-ckpt-finalize")
     future = _executor.submit(checkpoint.wait_for_ckpt_finalize, root.session_id, snapshot_id)
     _pending = request = _PendingSave(future)
+    if ckpt_format == "torch_dist" and root.globalRank == 0:
+        request.add_finalize_fn(lambda: save_config(CheckpointingConfig("torch_dist"), str(checkpoint_dir)))
     if verify_integrity and root.globalRank == 0:
         request.add_finalize_fn(lambda: checkpoint_validation.save_integrity_manifest(checkpoint_dir))
     if async_save:
@@ -289,23 +292,27 @@ def save_checkpoint(save_args: SaveCheckpointArgs) -> None:  # noqa: C901, PLR09
                                 optim_sd_kwargs={"metadata": metadata},
                                 model_sd_kwargs={"metadata": metadata},
                                 rerun_state=rerun_state,
-                                ckpt_format="torch_dist",
+                                ckpt_format=ckpt_format,
                                 save=args.save,
                                 verify_integrity=args.verify_integrity,
                             )
                         state_dict["num_floating_point_operations_so_far"] = save_args.num_floating_point_operations_so_far
                         train_state = None
                         if ckpt_format == "fsdp_dtensor":
-                            state_dict = preprocess_fsdp_dtensor_state_dict(args, state_dict, model[0])
+                            model_config = global_vars.get_run_config().model.transformer
+                            state_dict = preprocess_fsdp_dtensor_state_dict(model_config, state_dict, model[0])
+                            buffer = io.BytesIO()
+                            torch.save(state_dict["args"], buffer)
+                            state_dict["args"] = buffer.getvalue()
                         elif rank == 0:
                             state_dict[_CONTENT_METADATA_KEY] = {key: value for key, value in metadata.items() if key != "dp_cp_group"}
-                            if (state := global_vars.get_train_state()) is not None:
-                                train_state = replace(
-                                    state,
-                                    iteration=iteration,
-                                    num_floating_point_operations_so_far=save_args.num_floating_point_operations_so_far,
-                                    release=False,
-                                ).state_dict()
+                        if rank == 0 and (state := global_vars.get_train_state()) is not None:
+                            train_state = replace(
+                                state,
+                                iteration=iteration,
+                                num_floating_point_operations_so_far=save_args.num_floating_point_operations_so_far,
+                                release=False,
+                            ).state_dict()
 
                         print_rank_0(
                             f"[{_timestamp()}] saving checkpoint at iteration {iteration:7d} to {args.save} in {ckpt_format} format",

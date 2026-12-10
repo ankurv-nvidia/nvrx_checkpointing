@@ -45,12 +45,24 @@ template <> struct fmt::formatter<nanobind::str> : fmt::formatter<std::string_vi
     { return fmt::format_to(ctx.out(), "{}", StrView(obj, "<null>")); }
 };
 
+struct PySlot
+{
+    nanobind::handle container;
+    nanobind::handle key;
+};
+
+// Builds the Python value for a slot from its loaded checkpoint node and the slot's current value.
+using PyDecoder = nanobind::object (*)(StateTree const& tree, StateNode const& node, nanobind::handle current);
+
 class PyStateDictAccessor
 {
     public:
     PyStateDictAccessor()          = default;
     virtual ~PyStateDictAccessor() = default;
     CLASS_DELETE_COPY_AND_MOVE(PyStateDictAccessor);
+
+    [[nodiscard]] virtual bool Loading() const { return false; }
+    virtual void               Restore(StateNode const& /* node */, PySlot /* slot */, PyDecoder /* decoder */) {}
 
     [[nodiscard]] virtual RankTopology GetRankTopo() const                     = 0;
     [[nodiscard]] virtual std::string  GetNodeId(StateNode::Handle node) const = 0;
@@ -71,9 +83,21 @@ class PyStateDictAccessor
         if (node != nullptr) { RetainBlobData(std::move(data)); }
         return node;
     }
+
+    template <typename TData>
+    StateNode* RegisterState(StateNode::Handle parent, std::string_view name, TData data, PySlot slot, PyDecoder decoder)
+    {
+        auto* node = RegisterState(parent, name, std::move(data));
+        if (node != nullptr) { Restore(*node, slot, decoder); }
+        return node;
+    }
 };
 
-bool TryRegisterTorchStateDict(PyStateDictAccessor& scan, StateNode::Handle node, nanobind::str const& key, nanobind::handle val);
+bool TryRegisterTorchStateDict(PyStateDictAccessor& scan,
+                               StateNode::Handle    node,
+                               nanobind::str const& key,
+                               nanobind::handle     val,
+                               PySlot               slot);
 
 // Detect a list-of-DTensor (what `apply_factories` produces in place of a
 // ShardedTensorFactory) and register every element. Returns false on any other

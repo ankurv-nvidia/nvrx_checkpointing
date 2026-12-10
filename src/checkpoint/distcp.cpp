@@ -1286,31 +1286,6 @@ void WriteMetadata(std::filesystem::path const&                     ckptDir,
     auto output = OpenOutputFile(filepath);
     WriteBytes(output, pkl.data(), pkl.size(), filepath.string());
     FinishOutputFile(output, filepath);
-
-    // The format marker makes the directory loadable as a torch_dist checkpoint.
-    static constexpr std::string_view ConfigJson      = R"({"sharded_backend": "torch_dist", "sharded_backend_version": 1})";
-    auto const                        configPath      = ckptDir / "metadata.json";
-    bool                              hasNativeSchema = false;
-    snapshotRegistry.WalkNodes([&](StateNode const& node) {
-        constexpr std::string_view Prefix = "__nvrx_native_state_rank_";
-        constexpr std::string_view Suffix = "__";
-        auto const                 name   = std::string_view(node.name);
-        if (node.parent != StateNode::Handle::Root || node.GetType() != StateNode::Type::DynamicSizeBlob || !name.starts_with(Prefix)
-            || !name.ends_with(Suffix) || name.size() <= Prefix.size() + Suffix.size())
-        {
-            return;
-        }
-        auto const rank = name.substr(Prefix.size(), name.size() - Prefix.size() - Suffix.size());
-        if (std::ranges::all_of(rank, [](char digit) { return digit >= '0' && digit <= '9'; })) { hasNativeSchema = true; }
-    });
-    if (hasNativeSchema)
-    {
-        std::filesystem::remove(configPath);
-        return;
-    }
-    auto configOutput = OpenOutputFile(configPath);
-    WriteBytes(configOutput, ConfigJson.data(), ConfigJson.size(), configPath.string());
-    FinishOutputFile(configOutput, configPath);
 }
 
 namespace

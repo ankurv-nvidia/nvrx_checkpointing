@@ -888,7 +888,8 @@ static void RegisterTensorState(PyStateDictAccessor&                       scan,
                                 nb::handle                                 owner,
                                 std::unique_ptr<checkpoint::quant::Header> header)
 {
-    auto* node = name.contains('.') ? scan.RegisterStateByFQN(name, tensor) : scan.RegisterState(parent, name, tensor);
+    auto* node = parent == StateNode::Handle::Root && name.contains('.') ? scan.RegisterStateByFQN(name, tensor)
+                                                                         : scan.RegisterState(parent, name, tensor);
     if (node == nullptr) { return; }
     scan.AcquireTensorObjectRefForSnapshot(node->handle, nb::borrow<nb::object>(owner));
     if (header) { scan.RetainQuantHeader(std::move(header)); }
@@ -1038,8 +1039,42 @@ bool TryRegisterTorchStateDictList(PyStateDictAccessor& scan, StateNode::Handle 
 bool IsTorchShardedState(nb::handle value)
 { return IsMegatronShardedTensor(value) || IsMegatronShardedTensorFactory(value) || IsMegatronShardedObject(value); }
 
-bool TryRegisterTorchStateDict(PyStateDictAccessor& scan, StateNode::Handle node, nb::str const& key, nb::handle val)
+static nb::object TorchDtypeObject(Tensor::DType dtype);
+static bool
+TryRegisterTorchLoadStateDict(PyStateDictAccessor& scan, StateNode::Handle node, nb::str const& key, nb::handle value, PySlot slot);
+
+static nb::object TorchDtypeValue(StateTree const& /* tree */, StateNode const& node, nb::handle /* current */)
+{ return TorchDtypeObject(static_cast<Tensor::DType>(std::get<StateNode::Scalar>(node.data).Cast<int64_t>())); }
+
+static nb::object TorchGeneratorValue(StateTree const& /* tree */, StateNode const& node, nb::handle current)
 {
+    auto const& blob  = std::get<StateNode::DynamicSizeBlob>(node.data);
+    auto const  torch = nb::module_::import_("torch");
+    auto const  state = nb::bytearray(reinterpret_cast<void const*>(blob.handle), blob.storageSize);    // NOLINT
+    current.attr("set_state")(torch.attr("frombuffer")(state, nb::arg("dtype") = torch.attr("uint8")));
+    return nb::borrow(current);
+}
+
+static nb::object TorchTensorValue(StateTree const& /* tree */, StateNode const& node, nb::handle current)
+{
+    if (node.GetType() == StateNode::Type::Invalid) { return nb::borrow(current); }
+    auto const& shard = *std::get<DTensor>(node.data).shards.begin();
+    if (shard.storageSize == 0) { return nb::borrow(current); }
+    nb::list extents;
+    for (auto const range : shard.sharddim) { extents.append(range.end - range.begin); }
+    auto* const data   = reinterpret_cast<char*>(shard.handle);    // NOLINT
+    auto const  buffer = nb::steal(PyMemoryView_FromMemory(data, static_cast<Py_ssize_t>(shard.storageSize), PyBUF_WRITE));
+    if (!buffer.is_valid()) { throw nb::python_error(); }
+    auto const       torch  = nb::module_::import_("torch");
+    auto const       source = torch.attr("frombuffer")(buffer, nb::arg("dtype") = TorchDtypeObject(shard.snapshotDtype));
+    nb::object const local  = IsTorchDTensor(current) ? nb::object(current.attr("_local_tensor")) : nb::borrow<nb::object>(current);
+    local.attr("detach")().attr("copy_")(source.attr("reshape")(nb::tuple(extents)));
+    return nb::borrow(current);
+}
+
+bool TryRegisterTorchStateDict(PyStateDictAccessor& scan, StateNode::Handle node, nb::str const& key, nb::handle val, PySlot slot)
+{
+    if (scan.Loading() && TryRegisterTorchLoadStateDict(scan, node, key, val, slot)) { return true; }
     if (IsTorchDTensor(val) || (IsTorchTensor(val) && nb::cast<nb::tuple>(val.attr("shape")).empty()))
     {
         auto tensorState = TorchDTensorState(scan.GetRankTopo(), StrView(key), val);
@@ -1057,7 +1092,7 @@ bool TryRegisterTorchStateDict(PyStateDictAccessor& scan, StateNode::Handle node
     }
     if (IsTorchDtype(val))
     {
-        scan.RegisterState(node, StrView(key), TorchDtypeState(val));
+        scan.RegisterState(node, StrView(key), TorchDtypeState(val), slot, TorchDtypeValue);
         return true;
     }
     if (IsMegatronShardedTensor(val))
@@ -1081,7 +1116,7 @@ bool TryRegisterTorchStateDict(PyStateDictAccessor& scan, StateNode::Handle node
     }
     if (IsTorchGenerator(val))
     {
-        scan.RegisterState(node, StrView(key), TorchGeneratorBlob(StrView(key), val));
+        scan.RegisterState(node, StrView(key), TorchGeneratorBlob(StrView(key), val), slot, TorchGeneratorValue);
         return true;
     }
     return false;
@@ -1096,7 +1131,7 @@ nb::object TorchDtypeObject(Tensor::DType dtype)
     throw std::invalid_argument("Unsupported loaded tensor dtype");
 }
 
-bool TryRegisterTorchLoadStateDict(PyStateDictAccessor& scan, nb::str const& key, nb::handle value)
+bool TryRegisterTorchLoadStateDict(PyStateDictAccessor& scan, StateNode::Handle node, nb::str const& key, nb::handle value, PySlot slot)
 {
     if (!IsTorchTensor(value)) { return false; }
     nb::object const local = IsTorchDTensor(value) ? nb::object(value.attr("_local_tensor")) : nb::borrow<nb::object>(value);
@@ -1113,6 +1148,6 @@ bool TryRegisterTorchLoadStateDict(PyStateDictAccessor& scan, nb::str const& key
     {
         metadata.AddShard(shard);
     }
-    scan.RegisterStateByFQN(StrView(key), std::move(metadata));
+    scan.RegisterState(node, StrView(key), std::move(metadata), slot, TorchTensorValue);
     return true;
 }

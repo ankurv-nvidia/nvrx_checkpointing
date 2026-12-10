@@ -6,21 +6,20 @@
 from __future__ import annotations
 
 import inspect
-from contextvars import ContextVar
+import io
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from nvrx_checkpointing import checkpoint
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from types import ModuleType
 
 _INSTALL_MARKER = "_nvrx_checkpointing_dictionary_load_installed"
-_BOOTSTRAP_TEMPLATE: ContextVar[Any] = ContextVar("checkpoint_bootstrap_template", default=None)
 
 
 def _wrap_load(function: Callable[..., Any]) -> Callable[..., Any]:
@@ -43,47 +42,25 @@ def _wrap_load(function: Callable[..., Any]) -> Callable[..., Any]:
         if not (directory / ".metadata").is_file():
             return function(*args, **kwargs)
         planner = call.arguments.get("planner")
-        if (
-            planner is not None
-            and type(planner).__module__ != "torch.distributed.checkpoint.default_planner"
-            and (directory / "metadata.json").is_file()
-        ):
+        if (directory / "metadata.json").is_file():
             return function(*args, **kwargs)
         state = call.arguments["state_dict"]
-        if "args" in state and state["args"] is None and (template := _BOOTSTRAP_TEMPLATE.get()) is not None:
-            state["args"] = template
+        if "args" in state:
+            state["args"] = None
         initialized = dist.is_available() and dist.is_initialized()
-        checkpoint.load_checkpoint(
-            directory,
-            state,
-            rank=dist.get_rank() if initialized else 0,
-            world_size=dist.get_world_size() if initialized else 1,
-            allow_partial_load=getattr(planner, "allow_partial_load", False),
-        )
+        rank, world_size = (dist.get_rank(), dist.get_world_size()) if initialized else (0, 1)
+        root = checkpoint.model_state.create_root(0, rank, world_size, [], world_size)
+        root.load_checkpoint(directory, state, getattr(planner, "allow_partial_load", False))
+        if "args" in state:
+            state["args"] = torch.load(io.BytesIO(state["args"]), weights_only=False)
         return None
 
     return load
 
 
-def install(checkpointing_module: ModuleType) -> None:
+def install() -> None:
     """Install the dictionary load hook in Megatron's filesystem load path."""
     if not getattr(dcp, _INSTALL_MARKER, False):
         dcp.load = _wrap_load(dcp.load)
         dcp.load_state_dict = _wrap_load(dcp.load_state_dict)
         setattr(dcp, _INSTALL_MARKER, True)
-    original = getattr(checkpointing_module, "_load_base_checkpoint", None)
-    if original is not None and not getattr(original, _INSTALL_MARKER, False):
-        signature = inspect.signature(original)
-
-        @wraps(original)
-        def load_base_checkpoint(*args: Any, **kwargs: Any) -> Any:
-            call = signature.bind(*args, **kwargs)
-            call.apply_defaults()
-            token = _BOOTSTRAP_TEMPLATE.set(call.arguments.get("args") if call.arguments.get("rank0") else None)
-            try:
-                return original(*args, **kwargs)
-            finally:
-                _BOOTSTRAP_TEMPLATE.reset(token)
-
-        setattr(load_base_checkpoint, _INSTALL_MARKER, True)
-        checkpointing_module._load_base_checkpoint = load_base_checkpoint  # noqa: SLF001

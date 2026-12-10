@@ -58,7 +58,7 @@ def _install_load_wrapper() -> None:
     if checkpointing_module is not None and hasattr(checkpointing_module, "FileSystemReader"):
         from .load import install as install_dictionary_load
 
-        install_dictionary_load(checkpointing_module)
+        install_dictionary_load()
 
 
 def _install_async_queue_bindings() -> None:

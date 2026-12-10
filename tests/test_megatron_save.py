@@ -54,9 +54,10 @@ def save(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType]:
         get_checkpoint_tracker_filename=lambda *_args, **_kwargs: "tracker",
         get_rng_state=lambda *_args, **_kwargs: {},
         maybe_save_dataloader_state=lambda *_args, **_kwargs: None,
+        preprocess_fsdp_dtensor_state_dict=lambda _args, state, _model: state,
         project_checkpoint_policy=lambda args, checkpoint, **overrides: SimpleNamespace(**{**vars(args), **vars(checkpoint), **overrides}),
     )
-    run_config = SimpleNamespace(checkpoint=SimpleNamespace(verify_integrity=False))
+    run_config = SimpleNamespace(checkpoint=SimpleNamespace(verify_integrity=False), model=SimpleNamespace(transformer=SimpleNamespace()))
     global_vars = _module(
         "megatron.training.global_vars",
         get_args=SimpleNamespace,
@@ -82,6 +83,11 @@ def save(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType]:
         "megatron": megatron,
         "megatron.core": core,
         "megatron.core.dist_checkpointing": _module("megatron.core.dist_checkpointing", validation=SimpleNamespace()),
+        "megatron.core.dist_checkpointing.core": _module(
+            "megatron.core.dist_checkpointing.core",
+            CheckpointingConfig=str,
+            save_config=lambda *_args: None,
+        ),
         "megatron.core.dist_checkpointing.state_dict_utils": state_dict_utils,
         "megatron.core.msc_utils": msc_utils,
         "megatron.core.rerun_state_machine": rerun,
@@ -772,12 +778,14 @@ def test_async_finalize_publishes_inside_its_iteration_span(
     assert events == ["enter nvrx.checkpoint.finalize 40 40", "publish 40", "exit nvrx.checkpoint.finalize"]
 
 
+@pytest.mark.parametrize("ckpt_format", ["torch_dist", "fsdp_dtensor"])
 @pytest.mark.parametrize("async_save", [False, True])
 def test_save_publishes_training_state_after_durability(
     save: ModuleType,
     retention: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
     async_save: bool,
+    ckpt_format: str,
 ) -> None:
     @dataclass
     class TrainState:
@@ -801,6 +809,8 @@ def test_save_publishes_training_state_after_durability(
         return save._pending
 
     retention.args.async_save = async_save
+    retention.args.ckpt_format = ckpt_format
+    monkeypatch.setattr(save, "generate_state_dict", lambda *_args, **_kwargs: {"args": None})
     monkeypatch.setattr(save.global_vars, "get_train_state", lambda: state)
     monkeypatch.setattr(save, "save_state_dict_checkpoint", stage)
     monkeypatch.setattr(
@@ -810,7 +820,7 @@ def test_save_publishes_training_state_after_durability(
         raising=False,
     )
 
-    save.save_checkpoint(_save_args(save, 120, object(), None, None, 50))
+    save.save_checkpoint(_save_args(save, 120, [object()], None, None, 50))
 
     assert state == TrainState()
     if async_save:
@@ -1122,7 +1132,7 @@ def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_ap
         assert state is payload
         assert directory == tmp_path / "iter_0000040"
         assert snapshot_id == save_args.iteration
-        assert kwargs == {"async_save": async_save, "verify_integrity": False}
+        assert kwargs == {"async_save": async_save, "ckpt_format": "torch_dist", "verify_integrity": False}
         events.append("shared API")
         if async_save:
             save._pending = request = save._PendingSave(future)
@@ -1152,6 +1162,45 @@ def test_megatron_save_delegates_complete_state_and_publication_to_the_shared_ap
         save.maybe_finalize_async_save(blocking=True)
     assert events == [*expected, "published"]
     assert save._pending is None
+
+
+def test_fsdp_dtensor_save_preprocesses_state_and_pickles_arguments(
+    save: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    args = SimpleNamespace(rank=0, save=tmp_path, use_distributed_optimizer=False, async_save=False, ckpt_format="fsdp_dtensor")
+    chunk = object()
+    transformer = save.global_vars.get_run_config().model.transformer
+    calls = []
+
+    def generate(*_values: object, **kwargs: object) -> dict:
+        calls.append(("generate", kwargs["ckpt_format"]))
+        return {"model": "model state", "args": SimpleNamespace(lr=0.5)}
+
+    def preprocess(config: object, state: dict, model: object) -> dict:
+        calls.append(("preprocess", config, model))
+        return {**state, "model": "fsdp_dtensor model state"}
+
+    def save_state(state: dict, _directory: Path, _snapshot_id: int, **kwargs: object) -> None:
+        saved_args = torch.load(io.BytesIO(state["args"]), weights_only=False)
+        calls.append(("save", kwargs["ckpt_format"], state["model"], saved_args))
+
+    monkeypatch.setattr(save, "get_args", lambda: args)
+    monkeypatch.setattr(save, "get_rerun_state_machine", lambda: SimpleNamespace(state_dict=lambda **_kwargs: {}))
+    monkeypatch.setattr(save, "generate_state_dict", generate)
+    monkeypatch.setattr(save, "preprocess_fsdp_dtensor_state_dict", preprocess)
+    monkeypatch.setattr(save, "save_state_dict_checkpoint", save_state)
+    monkeypatch.setattr(save, "get_checkpoint_name", lambda *_args, **_kwargs: tmp_path / "iter_0000040")
+    _record_tracker(save, monkeypatch, [], "published")
+
+    save.save_checkpoint(_save_args(save, 40, [chunk], None, None, 0))
+
+    assert calls == [
+        ("generate", "fsdp_dtensor"),
+        ("preprocess", transformer, chunk),
+        ("save", "fsdp_dtensor", "fsdp_dtensor model state", SimpleNamespace(lr=0.5)),
+    ]
 
 
 @pytest.mark.parametrize("omitted", [None, {}], ids=["disabled", "empty"])
@@ -1191,8 +1240,9 @@ def test_legacy_save_completes_omitted_runtime_state_after_loader_sidecar(
 
     iteration = 8
 
-    def save_state(state: dict, _directory: Path, snapshot_id: int, *, async_save: bool, verify_integrity: bool) -> None:
+    def save_state(state: dict, _directory: Path, snapshot_id: int, *, async_save: bool, ckpt_format: str, verify_integrity: bool) -> None:
         assert not async_save
+        assert ckpt_format == "torch_dist"
         assert not verify_integrity
         assert snapshot_id == iteration
         captured.append(state)
@@ -1564,17 +1614,20 @@ def test_prepared_save_preserves_payload_and_defers_caller_publication(
     queue.close()
 
 
+@pytest.mark.parametrize("ckpt_format", ["torch_dist", "fsdp_dtensor"])
 def test_prepared_sync_save_finishes_integrity_before_return(
     save: ModuleType,
     writer: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    ckpt_format: str,
 ) -> None:
     events = []
+    monkeypatch.setattr(save, "save_config", lambda config, path: events.append((config, path)))
     monkeypatch.setattr(save.checkpoint_validation, "save_integrity_manifest", events.append, raising=False)
-    assert save.save_state_dict_checkpoint({}, tmp_path, 7, verify_integrity=True) is None
+    assert save.save_state_dict_checkpoint({}, tmp_path, 7, verify_integrity=True, ckpt_format=ckpt_format) is None
     assert writer.events[-1][0] == "durable"
-    assert events == [tmp_path]
+    assert events == [("torch_dist", str(tmp_path))] * (ckpt_format == "torch_dist") + [tmp_path]
     assert save._pending is None
 
 
