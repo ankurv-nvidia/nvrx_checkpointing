@@ -271,7 +271,13 @@ def test_capture_updates_normalized_dotted_paths(tmp_path: Path) -> None:
         torch.testing.assert_close(loaded["model"]["layer"]["weight"], torch.arange(4, dtype=torch.float32) + iteration)
         assert _load_object(directory, "blob.value") == {"iteration": iteration}
 
-    root.register_state_dict({"scalar.value": 1.5})
+    root.register_state_dict(
+        {
+            "scalar.value": 1.5,
+            "blob.value": _serialize({"iteration": 2}),
+            "model.layer": {"weight": torch.arange(4, dtype=torch.float32) + 2},
+        },
+    )
     with pytest.raises(RuntimeError, match="changed scalar type"):
         root.wait_for_async_completion()
 
@@ -322,12 +328,10 @@ def test_capture_refreshes_only_selected_values_using_checkpoint_keys(tmp_path: 
     for rank, root in enumerate(roots):
         supplied = state(1)
         if "model.weight" not in plans[rank]:
-            del supplied["source_only"]
+            supplied["source_only"]["renamed"] = ShardedTensor.from_rank_offsets("model.weight", torch.full((4,), -100.0))
         for index in range(2):
             if f"objects/shard_{index}_2" not in plans[rank]:
-                del supplied[f"object{index}"]
-        assert len(supplied) < len(state(1))
-        supplied.setdefault("source_only", {})["weight"] = torch.full((2,), -100.0)
+                supplied[f"object{index}"] = ShardedObject("objects", {"unused": "x" * 4096}, (2,), (index,))
         root.register_state_dict(supplied)
         root.save_async(1, tmp_path)
     for root in roots:

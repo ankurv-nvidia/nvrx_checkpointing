@@ -106,6 +106,8 @@ def _blob_payload(payload: object, version: int) -> bytes:
 
 
 def _shard_payload(shard: tuple, dtype: int, handle: int, version: int, strides: tuple[int, ...] | None) -> bytes:
+    if version == 8:
+        version = 3
     rank, ranges, storage_size, device, device_index = shard
     strided = strides is not None
     values = strides if strided else ()
@@ -436,7 +438,7 @@ def test_script_runs_without_torch_or_numpy(tmp_path: Path) -> None:
     assert output.read_text(encoding="utf-8").startswith("<!DOCTYPE html>")
 
 
-@pytest.mark.parametrize("version", [2, 3, 4, 5, 6, 7])
+@pytest.mark.parametrize("version", [2, 3, 4, 5, 6, 7, 8, 9])
 def test_metadata_registries_retain_blob_sizes_and_replica_ranks(tmp_path: Path, version: int) -> None:
     tree = _Tree(0)
     shards = [(rank, [(offset, offset + 1)], size, b"cpu\0", 0) for offset, size in ((0, 3), (1, 5)) for rank in (0, 1)]
@@ -487,7 +489,7 @@ def test_metadata_counts_local_membership_without_replica_hints(
     assert {rank: value[0] for rank, value in leaves["payload"].ranks.items()} == dict.fromkeys(expected_ranks, 17)
 
 
-@pytest.mark.parametrize("version", [4, 5, 6, 7])
+@pytest.mark.parametrize("version", [4, 5, 6, 7, 9])
 @pytest.mark.parametrize(
     ("shape", "strides"),
     [
@@ -519,7 +521,7 @@ def test_strided_shards_preserve_following_registry_entries(
     assert entries["iteration"].replicas == (0,)
 
 
-@pytest.mark.parametrize("version", [5, 6, 7])
+@pytest.mark.parametrize("version", [5, 6, 7, 9])
 def test_compact_shards_remove_eight_wire_bytes_per_shard(tmp_path: Path, version: int) -> None:
     tree = _Tree(0)
     shards = [(rank, [(0, 1)], 4, b"cpu\0", 0) for rank in (0, 1)]
@@ -581,6 +583,6 @@ def test_counted_shards_reject_invalid_stride_count(tmp_path: Path, count: int) 
 
 def test_registry_reader_rejects_unknown_metadata_version(tmp_path: Path) -> None:
     path = tmp_path / "registry.global.bin"
-    _Tree(0).write(path, version=8)
-    with pytest.raises(ValueError, match="unsupported registry version 8"):
+    _Tree(0).write(path, version=10)
+    with pytest.raises(ValueError, match="unsupported registry version 10"):
         registry_tree.read_registry(path)

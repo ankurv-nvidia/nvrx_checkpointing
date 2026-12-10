@@ -7,8 +7,10 @@ from __future__ import annotations
 import hashlib
 import io
 import pickle
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+import pytest
 import torch
 import torch.distributed.checkpoint as dcp
 from nvrx_checkpointing import debug
@@ -116,3 +118,33 @@ def test_native_server_blob_claim_uses_exact_archive_bytes(tmp_path: Path) -> No
     (checkpoint / "0.metadata.info").write_text("\n".join(sorted(claims)))
 
     debug.distcp_trace(checkpoint, extract_tensor_data=False)
+
+
+def test_native_raw_archive_bytes_remain_opaque(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkpoint = tmp_path / "checkpoint"
+    raw = _archive({"message": "opaque"}).getvalue()
+    dcp.save({"payload": b"placeholder"}, checkpoint_id=checkpoint)
+    with (checkpoint / ".metadata").open("rb") as stream:
+        metadata = pickle.load(stream)  # noqa: S301
+    index, storage = next(iter(metadata.storage_data.items()))
+    (checkpoint / storage.relative_path).write_bytes(raw)
+    metadata.storage_data[index] = type(storage)(storage.relative_path, 0, len(raw))
+    with (checkpoint / ".metadata").open("wb") as stream:
+        pickle.dump(metadata, stream)
+
+    def reject_deserialization(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Raw native bytes require no object deserialization")
+
+    monkeypatch.setattr(torch, "load", reject_deserialization)
+
+    assert debug.load_common_state_dict(checkpoint) == {"payload": raw}
+    debug.distcp_trace(checkpoint, extract_tensor_data=False, verify_native_server=False)
+    assert hashlib.md5(raw).hexdigest() in (checkpoint / "common_pt_dump.info").read_text()  # noqa: S324
+
+
+def test_native_none_scalar_requires_zero_payload() -> None:
+    metadata = SimpleNamespace(nvrx_scalar_type="none")
+
+    assert debug.decode_scalar(metadata, bytes(8)) is None
+    with pytest.raises(ValueError, match="Invalid checkpoint None value"):
+        debug.decode_scalar(metadata, (1).to_bytes(8, "little"))

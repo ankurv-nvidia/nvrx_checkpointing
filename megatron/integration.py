@@ -54,12 +54,18 @@ def _install_load_wrapper() -> None:
     dist_checkpointing.load = load
     setattr(dist_checkpointing, _NATIVE_LOAD_MARKER, True)
     training_module.load_checkpoint = native_save._wrap_load_checkpoint(training_module.load_checkpoint)  # noqa: SLF001
+    checkpointing_module = sys.modules.get("megatron.training.checkpointing")
+    if checkpointing_module is not None and hasattr(checkpointing_module, "FileSystemReader"):
+        from .load import install as install_dictionary_load
+
+        install_dictionary_load(checkpointing_module)
 
 
 def _install_async_queue_bindings() -> None:
     """Bind Megatron's training-loop callbacks to native's rank-local queue."""
     from megatron.training import initialize as initialize_module
     from megatron.training import training as training_module
+    from megatron.training import utils as training_utils
 
     if getattr(training_module, _NATIVE_ASYNC_MARKER, False):
         return
@@ -68,6 +74,7 @@ def _install_async_queue_bindings() -> None:
 
     initialize_module.init_persistent_async_worker = native_save.init_persistent_async_worker
     training_module.maybe_finalize_async_save = native_save.maybe_finalize_async_save
+    training_utils.has_nvrx_checkpointing_async_support = lambda: True
 
     setattr(training_module, _NATIVE_ASYNC_MARKER, True)
 

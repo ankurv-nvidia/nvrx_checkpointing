@@ -247,6 +247,7 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
     training_package.initialize = initialize_module
     training_package.inprocess_restart = restart_module
     training_package.training = training_module
+    training_package.utils = SimpleNamespace(has_nvrx_checkpointing_async_support=lambda: False)
     megatron.training = training_package
 
     modules = {
@@ -284,6 +285,7 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
     calls.initialize_module = initialize_module
     calls.restart_module = restart_module
     calls.training_module = training_module
+    calls.training_utils = training_package.utils
     calls.args = training_args
     return integration, calls
 
@@ -295,6 +297,7 @@ def test_install_patches_only_native_call_sites(monkeypatch: pytest.MonkeyPatch)
 
     assert calls.init == [(3, "forkserver")]
     assert calls.finalize == [((True,), {"terminate": True})]
+    assert calls.training_utils.has_nvrx_checkpointing_async_support()
     assert calls.restart_module.reset_persistent_async_worker("nvrx") == "reference-reset"
     integration_source = (REPO_ROOT / "megatron/integration.py").read_text()
     assert "megatron.training.arguments" not in integration_source

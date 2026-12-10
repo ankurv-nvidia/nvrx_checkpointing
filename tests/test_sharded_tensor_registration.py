@@ -129,10 +129,10 @@ def paused_find_spec(name, *args, **kwargs):
     return find_spec(name, *args, **kwargs)
 
 
-class SecondState(dict):
-    def keys(self):
+class SecondKey(str):
+    def __str__(self):
         second_scan.set()
-        return super().keys()
+        return super().__str__()
 
 
 try:
@@ -140,7 +140,7 @@ try:
     importlib.util.find_spec = paused_find_spec
     roots[0].register_state_dict({"weight": torch.arange(4), "dtype": torch.int64})
     assert entered.wait(10), "first registration did not initialize its type cache"
-    roots[1].register_state_dict(SecondState(weight=torch.arange(4), dtype=torch.int64))
+    roots[1].register_state_dict({SecondKey("weight"): torch.arange(4), "dtype": torch.int64})
     for root in roots:
         root.finalize_registry()
     for root in roots:
@@ -561,7 +561,7 @@ def test_register_state_dict_rebinds_a_complete_nested_state() -> None:
 
 @pytest.mark.integration
 @_REQUIRES_CHECKPOINT_SERVER
-def test_register_state_dict_matches_optimizer_tuple_keys() -> None:
+def test_register_state_dict_matches_optimizer_tuple_keys(tmp_path: Path) -> None:
     root = _create_root()
     dtype_pair = (torch.bfloat16, torch.float32)
     state = {"optimizer": {dtype_pair: {"step": 1}}}
@@ -573,6 +573,21 @@ def test_register_state_dict_matches_optimizer_tuple_keys() -> None:
     assert root.snapshot_size == 0
     assert state["optimizer"][dtype_pair]["step"] == 1
     assert refreshed["optimizer"][dtype_pair]["step"] == 2
+    root.save(1, tmp_path)
+    checkpoint.wait_for_ckpt_finalize(root.session_id, 1)
+    target = {"optimizer": {dtype_pair: {"step": 0}}}
+    for _ in range(2):
+        target["optimizer"][dtype_pair]["step"] = 0
+        root.load_checkpoint(tmp_path, target, allow_partial_load=False)
+        assert target == refreshed
+        assert next(iter(target["optimizer"])) is dtype_pair
+
+    root.register_state_dict(state)
+    root.save(2, tmp_path)
+    checkpoint.wait_for_ckpt_finalize(root.session_id, 2)
+    root.load_checkpoint(tmp_path, target, allow_partial_load=False)
+    assert target == state
+    assert next(iter(target["optimizer"])) is dtype_pair
 
 
 @pytest.mark.integration
@@ -622,12 +637,11 @@ def _float16_optimizer_state(offset: float) -> dict:
 @pytest.mark.integration
 @_REQUIRES_CHECKPOINT_SERVER
 def test_register_state_dict_accepts_float16_optimizer_master_weights() -> None:
-    # Two 6-element and one 2-element fp32 tensors plus the two int64 parameter indices.
-    expected_size = (6 + 6 + 2) * 4 + 2 * 8
     root = _create_root()
     root.register_state_dict(_float16_optimizer_state(0.0))
     root.finalize_registry()
-    assert root.snapshot_size == expected_size
+    expected_size = root.snapshot_size
+    assert expected_size == (6 + 6 + 2) * 4
 
     root.register_state_dict(_float16_optimizer_state(1.0))
     assert root.snapshot_size == expected_size
@@ -688,7 +702,7 @@ def test_register_state_dict_rejects_cyclic_tensor_lists() -> None:
     state.append(state)
     root.register_state_dict({"weight": state})
 
-    with pytest.raises(RuntimeError, match="Cyclic list in checkpoint state"):
+    with pytest.raises(ValueError, match="recursive container"):
         _ = root.snapshot_size
 
 
@@ -774,8 +788,8 @@ def test_register_state_dict_includes_all_object_shards(replica_id: int | tuple[
     assert root.snapshot_size == len(b"first") + len(b"second payload")
 
 
-@pytest.mark.parametrize("value", ["", b""])
-def test_register_state_dict_accepts_empty_dynamic_blob(value: str | bytes) -> None:
+@pytest.mark.parametrize("value", ["", b"", memoryview(b""), memoryview(bytearray())], ids=["str", "bytes", "readonly", "writable"])
+def test_register_state_dict_accepts_empty_dynamic_blob(value: str | bytes | memoryview) -> None:
     root = _create_root()
     root.register_state_dict({"value": value})
     root.finalize_registry()
@@ -818,7 +832,7 @@ def test_register_load_factory_uses_dotted_checkpoint_key() -> None:
     assert root.snapshot_size == tensor.numel() * tensor.element_size()
 
 
-def test_state_registration_accepts_integer_enum_list() -> None:
+def test_state_registration_accepts_integer_enum_list(tmp_path: Path) -> None:
     root = _create_root()
 
     root.register_state_dict(
@@ -834,9 +848,16 @@ def test_state_registration_accepts_integer_enum_list() -> None:
     )
     root.finalize_registry()
 
-    assert root.snapshot_size == 3 * 8
+    assert root.snapshot_size == 0
     with pytest.raises(AttributeError):
         root.snapshot_size = 0
+
+    root.save_async(1, tmp_path)
+    root.wait_for_async_completion()
+    checkpoint.wait_for_ckpt_finalize(root.session_id, 1)
+    target = {"args": {"cuda_graph_modules": [_CudaGraphModule.MAMBA] * 3}}
+    root.load_checkpoint(tmp_path, target, allow_partial_load=False)
+    assert target["args"]["cuda_graph_modules"] == list(_CudaGraphModule)
 
 
 @pytest.mark.integration
@@ -894,7 +915,7 @@ def test_save_roundtrips_sharded_rng_state_with_changing_serialized_size(tmp_pat
 def test_register_state_dict_accepts_repeated_normalized_paths() -> None:
     root = _create_root()
     initial = ShardedTensor.from_rank_offsets("a.b", torch.arange(4, dtype=torch.float32), (0, 0, 1))
-    root.register_state_dict({"a": {"b": initial}})
+    root.register_state_dict({"direct": initial, "a": {"b": initial}})
     root.finalize_registry()
     direct = ShardedTensor.from_rank_offsets("a.b", torch.arange(4, dtype=torch.float32), (0, 0, 1))
     nested = ShardedTensor.from_rank_offsets("a.b", torch.arange(4, dtype=torch.float32), (0, 0, 1))
@@ -916,7 +937,7 @@ def test_register_state_dict_accepts_repeated_normalized_paths() -> None:
 )
 @pytest.mark.integration
 @_REQUIRES_CHECKPOINT_SERVER
-def test_register_state_dict_ignores_unselected_paths(fresh: dict) -> None:
+def test_register_state_dict_rejects_changed_dictionary_keys(fresh: dict) -> None:
     root = _create_root()
     state = {"known": {"value": 1}}
     root.register_state_dict(state)
@@ -924,39 +945,51 @@ def test_register_state_dict_ignores_unselected_paths(fresh: dict) -> None:
     assert root.snapshot_size == 0
 
     root.register_state_dict(fresh)
-    assert root.snapshot_size == 0
+    with pytest.raises(RuntimeError, match="dictionary keys"):
+        root.wait_for_async_completion()
 
 
 @pytest.mark.integration
 @_REQUIRES_CHECKPOINT_SERVER
-def test_register_state_dict_allows_missing_registered_path() -> None:
+def test_register_state_dict_rejects_missing_registered_path() -> None:
     root = _create_root()
     root.register_state_dict({"known": {"value": 1}})
     root.finalize_registry()
     assert root.snapshot_size == 0
 
     root.register_state_dict({"known": {}})
-    assert root.snapshot_size == 0
+    with pytest.raises(RuntimeError, match="dictionary keys"):
+        root.wait_for_async_completion()
 
 
 @pytest.mark.integration
 @_REQUIRES_CHECKPOINT_SERVER
 @pytest.mark.parametrize(("initial", "updated"), [(True, False), (1, 2), (1.5, 2.5), (b"", b"")])
-def test_save_preserves_omitted_registered_value(tmp_path: Path, initial: float | bytes, updated: float | bytes) -> None:
+def test_save_rejects_omitted_registered_value(tmp_path: Path, initial: float | bytes, updated: float | bytes) -> None:
     session_id = next(_SESSION_IDS)
     root = checkpoint.model_state.create_root(session_id, 0, 1, ["localhost"], 1)
 
-    for iteration, state in enumerate(({"value": initial}, {}, {"value": updated}), 1):
-        root.register_state_dict(state)
+    for iteration, value in enumerate((initial, updated), 1):
+        root.register_state_dict({"value": value})
         if iteration == 1:
             root.finalize_registry()
         root.save(iteration, tmp_path / f"iter_{iteration:07d}")
         checkpoint.wait_for_ckpt_finalize(session_id, iteration)
 
+    root.register_state_dict({})
+    with pytest.raises(RuntimeError, match="dictionary keys"):
+        root.wait_for_async_completion()
 
-def test_register_state_dict_rejects_empty_tensor_shard() -> None:
+
+def test_register_state_dict_accepts_empty_tensor(tmp_path: Path) -> None:
     root = _create_root()
     root.register_state_dict({"value": torch.empty(0)})
-
-    with pytest.raises(RuntimeError, match="non-positive dim"):
-        root.wait_for_async_completion()
+    root.finalize_registry()
+    root.wait_for_async_completion()
+    root.save_async(1, tmp_path)
+    root.wait_for_async_completion()
+    checkpoint.wait_for_ckpt_finalize(root.session_id, 1)
+    empty = torch.empty(0)
+    target = {"value": empty}
+    root.load_checkpoint(tmp_path, target, allow_partial_load=False)
+    assert target["value"] is empty

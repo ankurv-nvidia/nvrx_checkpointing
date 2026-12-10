@@ -300,7 +300,7 @@ static void WriteMetadataImpl(std::string const& outDir, nb::list const& tensors
         auto [leafName, parent]              = tree.FindOrAddNodeByFQN(fqn);
         tree.AddChild(parent, leafName).data = StateNode::DynamicSizeBlob{.replicas = {Rank{0}}, .handle = 0, .storageSize = bytes.size()};
     }
-    checkpoint::distcp::WriteMetadata(std::filesystem::path(outDir), tree);
+    checkpoint::distcp::WriteMetadata(std::filesystem::path(outDir), tree, {});
 }
 
 NB_MODULE(_distcp_shim, m)    // NOLINT

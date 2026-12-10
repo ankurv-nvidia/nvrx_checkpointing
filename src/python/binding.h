@@ -16,15 +16,6 @@
 #include <utility>
 #include <vector>
 
-template <typename T, typename TPy> static bool IsTuple(TPy const& tupleObj)
-{
-    for (size_t i = 0; i < tupleObj.size(); ++i)
-    {
-        if (!nanobind::isinstance<T>(tupleObj[i])) { return false; }
-    }
-    return true;
-}
-
 inline std::string_view StrView(nanobind::str const& s, std::string_view const& nullReplacement = {})
 {
     Py_ssize_t  size = 0;
@@ -73,16 +64,13 @@ class PyStateDictAccessor
     }
 };
 
+nanobind::object TorchDtypeObject(Tensor::DType dtype);
 bool TryRegisterTorchStateDict(PyStateDictAccessor& scan, StateNode::Handle node, nanobind::str const& key, nanobind::handle val);
+bool TryRegisterTorchLoadStateDict(PyStateDictAccessor& scan, nanobind::str const& key, nanobind::handle value);
 
-// Register tensor shards in nested lists and preserve generic handling for other leaves.
+bool IsTorchShardedState(nanobind::handle value);
+
 bool TryRegisterTorchStateDictList(PyStateDictAccessor&  scan,
                                    StateNode::Handle     node,
                                    nanobind::str const&  key,
                                    nanobind::list const& listObj);
-
-void RegisterStateDictRecr(PyStateDictAccessor&           scan,
-                           StateNode::Handle              node,
-                           nanobind::dict const&          container,
-                           bool                           recursive,
-                           std::unordered_set<PyObject*>& visited);
