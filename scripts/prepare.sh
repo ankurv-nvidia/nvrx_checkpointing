@@ -51,7 +51,7 @@ function clone_megatron {
 # Checks out the pinned Megatron-LM commit in the given directory and prints its path.
 function megatron_root {
     set +x
-    COMMIT_HASH=${MEGATRON_COMMIT:-16251ac1221f4814cd39350def05cefa3c36734a}
+    COMMIT_HASH=${MEGATRON_COMMIT:-c7601db20cc4b4721f9cac67396da4b46ebb6152}
     MEGATRON_REPO_URL=${MEGATRON_REPO_URL:-https://github.com/NVIDIA/Megatron-LM.git}
     echo "MEGATRON_REPO_URL=${MEGATRON_REPO_URL}" >&2
     MEGATRON_ROOT=${1:-${MEGATRON_ROOT:-${REPO_ROOT}/../nvrx-megatron-lm}}
@@ -314,18 +314,9 @@ function container {
 
 function megatron {
     resolve_megatron_root
-    _NVCC_VERSION=$(nvcc --version)
-    printf '%s\n' "${_NVCC_VERSION}"
-    if [[ "${_NVCC_VERSION}" =~ release[[:space:]]+([0-9]+)\. ]]; then
-        export TMS_CUDA_MAJOR="${BASH_REMATCH[1]}"
-    else
-        echo "Unable to determine the CUDA major version from nvcc" >&2
-        return 1
-    fi
-    export MAX_JOBS=${MAX_JOBS:-4}
+    export MAX_JOBS=${MAX_JOBS:-32}
     export CC=gcc
     export CXX=g++
-    BASE_TRANSFORMER_ENGINE_VERSION=$(python -c 'import importlib.metadata as m; print(m.version("transformer-engine"))' 2>/dev/null || true)
     # nvidia-smi prints one line per GPU; capture the full output and slice the first
     # line in-shell. A truncating reader (head) closes the pipe early and SIGPIPEs
     # nvidia-smi, which pipefail would turn into a fatal exit on multi-GPU nodes.
@@ -334,11 +325,11 @@ function megatron {
     export TORCH_CUDA_ARCH_LIST=${_COMPUTE_CAP}
     NVTE_CUDA_ARCHS=$(nvte_cuda_archs "${_COMPUTE_CAP}")
     export NVTE_CUDA_ARCHS
-    export CAUSAL_CONV1D_FORCE_BUILD=TRUE
     if [ -f "$HOME/.local/bin/env" ]; then
         source $HOME/.local/bin/env
     fi
-    # A base without PyTorch, such as plain Ubuntu, gets the image's series built for the driver's CUDA.
+
+    # PyTorch: a base without it, such as plain Ubuntu, gets the image's series built for the driver's CUDA.
     python -c 'import torch' 2>/dev/null || uv pip install "torch==${PYTORCH_SERIES}.*" --torch-backend=auto
     if [[ -n "${PREPARE_WHEEL_CACHE:-}" ]]; then
         # Every revision of this script, toolchain and GPU architecture keeps caches of its own.
@@ -355,104 +346,68 @@ function megatron {
         # uv cache to avoid collision.
         export UV_CACHE_DIR="$(mktemp -d)" UV_NO_CACHE=1
     fi
-    # Installs keep a base image's NumPy, which packages such as its Numba cap.
-    export UV_CONSTRAINT=$(mktemp)
-    python -c 'import importlib.metadata as m; print("numpy==" + m.version("numpy"))' 2>/dev/null > "${UV_CONSTRAINT}" || true
-    printf '%s\n' 'tilelang==0.1.15' 'apache-tvm-ffi==0.1.12' 'flash-linear-attention==0.5.2' 'fla-core==0.5.2' >> "${UV_CONSTRAINT}"
-    uv pip install "nvidia-cudnn-frontend[cutedsl]==1.32.0"
-    # uv pip does not read pyproject dependency overrides, so Megatron's list is passed explicitly.
-    UV_OVERRIDES=$(mktemp)
-    python - "${MEGATRON_ROOT}/pyproject.toml" > "${UV_OVERRIDES}" <<'PY'
-import re
-import sys
-import tomllib
 
-replaced = {"transformer-engine", "nvidia-cudnn-frontend", "tilelang", "apache-tvm-ffi", "flash-linear-attention", "fla-core"}
-with open(sys.argv[1], "rb") as stream:
-    requirements = tomllib.load(stream)["tool"]["uv"].get("override-dependencies", [])
-for requirement in requirements:
-    name = re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", requirement.strip()).group()
-    if re.sub(r"[-_.]+", "-", name).lower() not in replaced:
-        print(requirement)
-PY
-    if [[ -n "${BASE_TRANSFORMER_ENGINE_VERSION}" ]]; then
-        printf '%s\n' "transformer-engine; sys_platform == 'never'" >> "${UV_OVERRIDES}"
-    else
-        # A uv override replaces the whole requirement, so the pin keeps the PyTorch and CUDA core extras.
-        printf '%s\n' "transformer-engine[pytorch,core_cu${TMS_CUDA_MAJOR}]==2.21.0" >> "${UV_OVERRIDES}"
-    fi
-    printf '%s\n' "nvidia-cudnn-frontend[cutedsl]==1.32.0" >> "${UV_OVERRIDES}"
-    printf '%s\n' 'tilelang==0.1.15' 'apache-tvm-ffi==0.1.12' 'flash-linear-attention==0.5.2' 'fla-core==0.5.2' >> "${UV_OVERRIDES}"
-    # A base image's quack-kernels stays in use; its FlashAttention-4 needs that release.
-    python -c 'import importlib.metadata as m; m.version("quack-kernels")' 2>/dev/null && echo "quack-kernels; sys_platform == 'never'" >> "${UV_OVERRIDES}"
-    cat "${UV_OVERRIDES}"
+    # Megatron-LM's editable install comes last; uv pip reads neither its lock nor its uv overrides, so that install gets both as files.
+    MEGATRON_LOCK=$(mktemp)
+    uv export --project "${MEGATRON_ROOT}" --frozen --no-hashes --no-emit-project --extra training --extra dev --extra otel --extra te --extra ssm > "${MEGATRON_LOCK}"
+    MEGATRON_OVERRIDES=$(mktemp)
+    python -c 'import sys, tomllib; print("\n".join(tomllib.load(open(sys.argv[1], "rb"))["tool"]["uv"]["override-dependencies"]))' "${MEGATRON_ROOT}/pyproject.toml" > "${MEGATRON_OVERRIDES}"
 
-    # The base's torch requires C++20, so Mamba, causal-conv1d and a missing flash-attn are built from source with it.
-    read -r MAMBA_GIT MAMBA_REV <<< "$(python -c 'import sys, tomllib; s = tomllib.load(open(sys.argv[1], "rb"))["tool"]["uv"]["sources"]["mamba-ssm"]; print(s["git"], s["rev"])' "${MEGATRON_ROOT}/pyproject.toml")"
-    export MAMBA_FORCE_BUILD=TRUE
-    specs=("causal-conv1d https://github.com/Dao-AILab/causal-conv1d.git v1.7.0" "mamba ${MAMBA_GIT} ${MAMBA_REV}")
-    python -c 'import flash_attn' 2>/dev/null || specs+=("flash-attention https://github.com/Dao-AILab/flash-attention.git v2.8.3.post2")
-    for spec in "${specs[@]}"; do
-        read -r name url ref <<< "${spec}"
-        git clone --quiet "${url}" "${name}"
-        git -C "${name}" checkout --quiet "${ref}"
-        sed -i 's/-std=c++17/-std=c++20/g' "${name}/setup.py"
-        grep -q -- '-std=c++20' "${name}/setup.py"
-        FLASH_ATTN_CUDA_ARCHS="${NVTE_CUDA_ARCHS}" wheel_install "${name}" --override "${UV_OVERRIDES}"
-        rm -rf "${name}"
-    done
-    printf '%s\n' "causal-conv1d; sys_platform == 'never'" "mamba-ssm; sys_platform == 'never'" >> "${UV_OVERRIDES}"
+    # Build tools: the final install builds its sources without isolation, so Megatron-LM's build group comes first.
+    uv pip install -r <(uv export --project "${MEGATRON_ROOT}" --frozen --no-hashes --no-emit-project --only-group build)
 
-    # Megatron-LM builds without isolation, so a base without pybind11 first gets its declared build requirements.
-    python -c 'import pybind11' 2>/dev/null || uv pip install -r <(python -c 'import sys, tomllib; print("\n".join(tomllib.load(open(sys.argv[1], "rb"))["build-system"]["requires"]))' "${MEGATRON_ROOT}/pyproject.toml")
-    uv pip install --no-build-isolation --override "${UV_OVERRIDES}" -e "${MEGATRON_ROOT}[training,dev,otel,te,ssm]"
-    FLA_PACKAGE_ROOT=$(python -c 'from importlib.metadata import distribution; d = distribution("fla-core"); assert d.version == "0.5.2", f"Unsupported fla-core version: {d.version}"; print(d.locate_file(""))')
-    if patch --batch --fuzz=0 --forward --dry-run -p1 -d "${FLA_PACKAGE_ROOT}" < "${SCRIPT_DIR}/fla-triton.patch"; then
-        patch --batch --fuzz=0 --forward -p1 -d "${FLA_PACKAGE_ROOT}" < "${SCRIPT_DIR}/fla-triton.patch"
-    else
-        patch --batch --force --fuzz=0 --reverse --dry-run -p1 -d "${FLA_PACKAGE_ROOT}" < "${SCRIPT_DIR}/fla-triton.patch"
-    fi
-    if [[ -n "${BASE_TRANSFORMER_ENGINE_VERSION}" ]]; then
-        python -c 'import importlib.metadata as m, sys; actual = m.version("transformer-engine"); assert actual == sys.argv[1], (actual, sys.argv[1]); import transformer_engine.pytorch' \
-            "${BASE_TRANSFORMER_ENGINE_VERSION}"
-    fi
-    # The CUTLASS DSL that Megatron-LM's packages bring must still serve FlashInfer.
-    python -c 'import cutlass.cutlass_dsl as dsl, flashinfer, tilelang; dsl.CuteExperimentalDSL'
-    # Error :  TypeError: make_kwargs_wrapper() got an unexpected keyword argument 'map_dataclass_to_tuple'
-    # uv pip install --system --no-cache --break-system-packages --no-build-isolation "flash-attn-4>=4.0.0b11" nvidia-cutlass-dsl[cu13]
+    # causal-conv1d: the locked release compiles as C++17, while the base PyTorch's headers need C++20.
+    CAUSAL_CONV1D_VERSION=$(sed -n 's/^causal-conv1d==\([^ ;]*\).*/\1/p' "${MEGATRON_LOCK}")
+    CAUSAL_CONV1D_FORCE_BUILD=TRUE cxx20_install causal-conv1d https://github.com/Dao-AILab/causal-conv1d.git "v${CAUSAL_CONV1D_VERSION:?}"
 
-    # Keep the DeepEP HybridEP installation symmetric with Megatron-LM's CI image.
-    DEEPEP_COMMIT=10d4dd7377d5bce900fbb4b80cce863764892b95
+    # mamba-ssm: the locked revision needs C++20 as well, so the final install keeps this build instead of rebuilding that revision and resolves its requirements in its place.
+    read -r MAMBA_GIT MAMBA_REV <<< "$(sed -n 's/^mamba-ssm @ git+\([^@]*\)@\([0-9a-f]*\).*/\1 \2/p' "${MEGATRON_LOCK}")"
+    MAMBA_FORCE_BUILD=TRUE cxx20_install mamba "${MAMBA_GIT:?}" "${MAMBA_REV:?}"
+    echo "mamba-ssm; sys_platform == 'never'" >> "${MEGATRON_OVERRIDES}"
+    MAMBA_REQUIREMENTS=$(mktemp)
+    python -c 'from importlib.metadata import requires; print("\n".join(requires("mamba-ssm")))' > "${MAMBA_REQUIREMENTS}"
+
+    # flash-attn: FlashAttention-2 is not a Megatron-LM dependency, so a base without it builds this release.
+    python -c 'import flash_attn' 2>/dev/null || FLASH_ATTN_CUDA_ARCHS="${NVTE_CUDA_ARCHS}" cxx20_install flash-attention https://github.com/Dao-AILab/flash-attention.git v2.8.3.post2
+
+    # DeepEP: not a Megatron-LM dependency, so it builds at the commit and with the patches of Megatron-LM's image, against Megatron-LM's NVSHMEM.
     export HYBRID_EP_MULTINODE=1
     export RDMA_CORE_HOME=/opt/rdma-core/build
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64/:${LD_LIBRARY_PATH:-}"
-
-    uv pip install nvidia-nvshmem-cu13==3.8.0
+    uv pip install --override "${MEGATRON_OVERRIDES}" nvidia-nvshmem-cu13
     NVSHMEM_LIB_DIR=$(python -c 'from pathlib import Path; import nvidia.nvshmem; print(Path(next(iter(nvidia.nvshmem.__path__))) / "lib")')
     pushd "${NVSHMEM_LIB_DIR}"
         ln -sf libnvshmem_host.so.3 libnvshmem_host.so
     popd
-
+    DEEPEP_COMMIT=$(sed -n 's/^ARG DEEPEP_COMMIT=//p' "${MEGATRON_ROOT}/docker/Dockerfile.ci.dev")
     git clone https://github.com/deepseek-ai/DeepEP.git
     pushd DeepEP
-        git fetch origin "${DEEPEP_COMMIT}"
+        git fetch origin "${DEEPEP_COMMIT:?}"
         git checkout FETCH_HEAD
-        patch -p1 < "${SCRIPT_DIR}/deepep.patch"
-        # Backport deepseek-ai/DeepEP#564 for NVSHMEM 3.5 and newer.
-        patch -p1 < "${SCRIPT_DIR}/deepep-nvshmem.patch"
+        patch -p1 < "${MEGATRON_ROOT}/docker/patches/deepep.patch"
+        patch -p1 < "${MEGATRON_ROOT}/docker/patches/deepep-nvshmem.patch"
     popd
-
     # DeepEP links only NCCL's GPUNetIO objects, so only the SendRecv kernels are generated.
     ONLY_FUNCS="SendRecv" wheel_install DeepEP
     rm -rf DeepEP
 
+    # Megatron-LM: its lock's versions and commits replace its git sources, whose tags can move, and the base keeps its PyTorch and Triton.
+    uv pip install --no-build-isolation --no-sources --override "${MEGATRON_OVERRIDES}" --constraint "${MEGATRON_LOCK}" -r "${MAMBA_REQUIREMENTS}" --group "${MEGATRON_ROOT}/pyproject.toml:test" --group "${MEGATRON_ROOT}/pyproject.toml:linting" -e "${MEGATRON_ROOT}[training,dev,otel,te,ssm]"
+
+    # fla-core: Megatron-LM's patch drops the autotune key that Triton 3.9 rejects at import.
+    FLA_PACKAGE_ROOT=$(python -c 'from importlib.metadata import distribution; print(distribution("fla-core").locate_file(""))')
+    if patch --batch --fuzz=0 --forward --dry-run -p1 -d "${FLA_PACKAGE_ROOT}" < "${MEGATRON_ROOT}/docker/patches/fla-triton-autotune.patch"; then
+        patch --batch --fuzz=0 --forward -p1 -d "${FLA_PACKAGE_ROOT}" < "${MEGATRON_ROOT}/docker/patches/fla-triton-autotune.patch"
+    else
+        patch --batch --force --fuzz=0 --reverse --dry-run -p1 -d "${FLA_PACKAGE_ROOT}" < "${MEGATRON_ROOT}/docker/patches/fla-triton-autotune.patch"
+    fi
+
     unset CC
     unset CXX
+    # The CUTLASS DSL that Megatron-LM's packages bring must still serve FlashInfer.
+    python -c 'import cutlass.cutlass_dsl as dsl, flashinfer, tilelang; dsl.CuteExperimentalDSL'
     python -c 'import megatron.core, transformer_engine.pytorch, causal_conv1d, mamba_ssm, flash_attn, deep_ep, megatron.training'
-    #pip install -e "${MEGATRON_ROOT}" --no-build-isolation --break-system-packages || true
     uv pip list
-    #pip install  --no-build-isolation --break-system-packages
-    # if nvidia gpus found then run run.sh
     nvidia-smi || echo "No nvidia gpus found"
     $*
 }
@@ -492,6 +447,17 @@ function wheel_install {
     fi
     uv pip install "$@" "${wheels}"/*.whl
     [[ -n "${PREPARE_WHEEL_CACHE:-}" ]] || rm -rf "${wheels}"
+}
+
+# Builds a source tree at the given revision as C++20, which the base PyTorch's headers need, and installs its wheel.
+function cxx20_install {
+    local name=$1 url=$2 ref=$3
+    git clone --quiet "${url}" "${name}"
+    git -C "${name}" checkout --quiet "${ref}"
+    sed -i 's/-std=c++17/-std=c++20/g' "${name}/setup.py"
+    grep -q -- '-std=c++20' "${name}/setup.py"
+    wheel_install "${name}" --no-deps
+    rm -rf "${name}"
 }
 
 # Installs the RDMA, InfiniBand verbs, mlx5 and NVML development files that GPU networking packages compile against.

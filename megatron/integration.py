@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 SUPPORTED_MEGATRON_COMMIT = "16251ac1221f4814cd39350def05cefa3c36734a"
+DEFAULT_MEGATRON_COMMIT = "c7601db20cc4b4721f9cac67396da4b46ebb6152"
 
 _NATIVE_SAVE_MARKER = "_nvrx_checkpointing_native_save_installed"
 _NATIVE_ASYNC_MARKER = "_nvrx_checkpointing_native_async_installed"
@@ -27,10 +28,10 @@ def _read_metadata_uncached(strategy: Any) -> None:
     Megatron's only cached metadata reader belongs to NVIDIA Resiliency
     Extension, and a training process loads its checkpoint once.
     """
-    while strategy is not None:
-        if getattr(strategy, "cache_metadata", False):
-            strategy.cache_metadata = False
-        strategy = getattr(strategy, "base_strategy", None)
+    while (base := getattr(strategy, "base_strategy", None)) is not None:
+        strategy = base
+    if getattr(strategy, "cache_metadata", False):
+        strategy.cache_metadata = False
 
 
 def _install_load_wrapper() -> None:
@@ -125,6 +126,9 @@ def _install_save_wrapper() -> None:
                 dp_gtp_remat_group=values.get("dp_gtp_remat_group"),
                 cp_group=values.get("cp_group"),
                 rng_state_key_prefix=values.get("rng_state_key_prefix", ""),
+                output_directory=values.get("save"),
+                verify_integrity=values.get("verify_integrity"),
+                on_saved=values.get("on_saved"),
             ),
         )
 
@@ -159,7 +163,7 @@ def main(argv: list[str] | None = None) -> None:
     runpy.run_path(str(entrypoint), run_name="__main__")
 
 
-__all__ = ["SUPPORTED_MEGATRON_COMMIT", "install", "main"]
+__all__ = ["DEFAULT_MEGATRON_COMMIT", "SUPPORTED_MEGATRON_COMMIT", "install", "main"]
 
 
 if __name__ == "__main__":

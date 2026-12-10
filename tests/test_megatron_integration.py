@@ -179,8 +179,15 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
         opt_param_scheduler: Any,
         num_floating_point_operations_so_far: int,
         checkpointing_context: Any = None,
+        pipeline_rank: Any = None,
+        expert_rank: Any = None,
+        tensor_rank: Any = None,
+        pipeline_parallel: Any = None,
+        expert_parallel: Any = None,
+        non_persistent_ckpt: bool = False,
         train_data_iterator: Any = None,
         preprocess_common_state_dict_fn: Any = None,
+        release: bool = False,
         tp_group: Any = None,
         pp_group: Any = None,
         dp_cp_group: Any = None,
@@ -189,6 +196,12 @@ def _load_integration(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Simp
         expt_dp_group: Any = None,
         rng_state_key_prefix: str = "",
         cp_group: Any = None,
+        on_saved: Any = None,
+        *,
+        save: str | None = None,
+        ckpt_format: str | None = None,
+        verify_integrity: bool | None = None,
+        adapter_key_filter: Any = None,
     ) -> str:
         return "reference"
 
@@ -294,21 +307,13 @@ def test_install_patches_only_native_call_sites(monkeypatch: pytest.MonkeyPatch)
 def test_training_save_forwards_constructed_groups(monkeypatch: pytest.MonkeyPatch) -> None:
     _, calls = _load_integration(monkeypatch)
     result = calls.training_module.save_checkpoint(
-        10,
-        "model",
-        "optimizer",
-        "scheduler",
-        123,
-        {"context": True},
-        train_data_iterator="iterator",
-        tp_group="tp",
-        pp_group="pp",
-        dp_cp_group="dp-cp",
-        dp_group="dp",
-        dp_gtp_remat_group="dp-gtp-remat",
-        expt_dp_group="edp",
-        rng_state_key_prefix="grid.",
-        cp_group="cp",
+        10, "model", "optimizer", "scheduler", 123, {"context": True},
+        None, None, None, None, None, False, "iterator", None, False,
+        "tp", "pp", "dp-cp", "dp", "dp-gtp-remat", "edp", "grid.", "cp",
+        on_saved="on-saved",
+        save="/other",
+        ckpt_format="torch_dist",
+        verify_integrity=False,
     )
 
     assert result == "native"
@@ -329,6 +334,9 @@ def test_training_save_forwards_constructed_groups(monkeypatch: pytest.MonkeyPat
         "dp_gtp_remat_group": "dp-gtp-remat",
         "cp_group": "cp",
         "rng_state_key_prefix": "grid.",
+        "output_directory": "/other",
+        "verify_integrity": False,
+        "on_saved": "on-saved",
     }
 
 
@@ -431,7 +439,15 @@ def test_native_load_forwards_the_caller_arguments_unchanged(monkeypatch: pytest
 def test_native_load_reads_metadata_without_the_extension_cache(monkeypatch: pytest.MonkeyPatch, as_keyword: bool) -> None:
     _, calls = _load_integration(monkeypatch)
     base = SimpleNamespace(cache_metadata=True)
-    strategy = SimpleNamespace(base_strategy=base)
+
+    class LoadStrategy:
+        base_strategy = base
+
+        @property
+        def cache_metadata(self) -> bool:
+            return self.base_strategy.cache_metadata
+
+    strategy = LoadStrategy()
     state = {"model": "tensor"}
 
     if as_keyword:
@@ -481,7 +497,7 @@ def test_adapter_and_resolver_pin_same_public_commit(monkeypatch: pytest.MonkeyP
     integration, _ = _load_integration(monkeypatch)
     resolver = (REPO_ROOT / "scripts/prepare.sh").read_text()
 
-    assert f"COMMIT_HASH=${{MEGATRON_COMMIT:-{integration.SUPPORTED_MEGATRON_COMMIT}}}" in resolver
+    assert f"COMMIT_HASH=${{MEGATRON_COMMIT:-{integration.DEFAULT_MEGATRON_COMMIT}}}" in resolver
     assert "https://github.com/NVIDIA/Megatron-LM.git" in resolver
     assert "gitlab" not in resolver.lower()
     assert "git -c protocol.version=1 clone" in resolver
