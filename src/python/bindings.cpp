@@ -724,6 +724,9 @@ static void SaveAsync(PythonStateTree& self, int iteration, std::filesystem::pat
     self.ChainAsyncCall([&self, iteration, dirpath] { self.SaveCheckpoint(static_cast<cipc::SnapshotId>(iteration), dirpath); });
 }
 
+static void LoadPythonCheckpoint(PythonStateTree& self, std::filesystem::path const& path, nb::dict const& state, bool allowPartial)
+{}
+
 NB_MODULE(checkpoint, m)    // NOLINT
 {
     m.def(
@@ -734,6 +737,7 @@ NB_MODULE(checkpoint, m)    // NOLINT
         },
         nb::arg("session_id"),
         nb::arg("iteration"));
+
     auto cls = nb::class_<PythonStateTree>(std::move(m), "model_state");
 
     cls.def_static(
@@ -796,11 +800,7 @@ NB_MODULE(checkpoint, m)    // NOLINT
             "startedAt",
             [](PythonStateTree const& self) { return self.SnapshotRegistry().startedAt.count(); },
             [](PythonStateTree& self, int64_t startedAt) { self.SetStartedAt(startedAt); })
-        .def("register_state_dict",
-             [](PythonStateTree& self, nb::dict stateDict) {
-                 nb::gil_scoped_release release;
-                 self.RegisterStateDict(std::move(stateDict));
-             })
+        .def("register_state_dict", &RegisterStateDict, nb::arg("state_dict"))
         .def("finalize_registry",
              [](PythonStateTree& self) {
                  nb::gil_scoped_release release;
@@ -822,8 +822,19 @@ NB_MODULE(checkpoint, m)    // NOLINT
             },
             nb::arg("iteration"),
             nb::arg("dirpath"))
-        .def("wait_for_async_completion", [](PythonStateTree& self) {
-            nb::gil_scoped_release release;
-            self.WaitForAsyncCalls();
-        });
+        .def("wait_for_async_completion",
+             [](PythonStateTree& self) {
+                 nb::gil_scoped_release release;
+                 self.WaitForAsyncCalls();
+             })
+        .def(
+            "load_checkpoint",
+            [](PythonStateTree& self, std::filesystem::path const& path, nb::dict const& state, bool allowPartial) {
+                nb::gil_scoped_release release;
+                LoadPythonCheckpoint(self, path, state, allowPartial);
+            },
+            nb::arg("path"),
+            nb::arg("state_dict"),
+            nb::arg("allow_partial_load"));
+    ;
 }
